@@ -4956,25 +4956,26 @@ struct test_qwen4_hc_norm_inject : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_lo;
     const int64_t n_tokens;
+    const ggml_type itype;   // Q8_0 or F32 inject weights
     ggml_tensor * xn_node     = nullptr;
     ggml_tensor * inject_node = nullptr;
     ggml_tensor * lo_node     = nullptr;
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "QWEN4_HC_NORM_INJECT"; }
-    std::string vars() override { return VARS_TO_STR3(n_embd, n_lo, n_tokens); }
+    std::string vars() override { return VARS_TO_STR4(n_embd, n_lo, n_tokens, itype); }
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { xn_node, inject_node, lo_node }; }
     double max_nmse_err() override { return 2e-2; }   // CPU: xn quantized to Q8_0
 
-    test_qwen4_hc_norm_inject(int64_t n_embd = 2560, int64_t n_lo = 320, int64_t n_tokens = 64)
-        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+    test_qwen4_hc_norm_inject(int64_t n_embd = 2560, int64_t n_lo = 320, int64_t n_tokens = 64, ggml_type itype = GGML_TYPE_Q8_0)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), itype(itype) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_set_name(residual, "residual");
         ggml_tensor * gamma    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
         ggml_set_name(gamma, "post");
-        ggml_tensor * wi = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, hc);
+        ggml_tensor * wi = ggml_new_tensor_2d(ctx, itype, n_embd*hc, hc);
         ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, n_lo);
 
         xn_node = ggml_mul(ctx, ggml_rms_norm(ctx, residual, 1e-6f), gamma);
@@ -4993,19 +4994,20 @@ struct test_qwen4_hc_post_norm_inject : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_lo;
     const int64_t n_tokens;
+    const ggml_type itype;   // Q8_0 or F32 inject weights
     ggml_tensor * post_node   = nullptr;
     ggml_tensor * xn_node     = nullptr;
     ggml_tensor * inject_node = nullptr;
     ggml_tensor * lo_node     = nullptr;
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "QWEN4_HC_POST_NORM_INJECT"; }
-    std::string vars() override { return VARS_TO_STR3(n_embd, n_lo, n_tokens); }
+    std::string vars() override { return VARS_TO_STR4(n_embd, n_lo, n_tokens, itype); }
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { post_node, xn_node, inject_node, lo_node }; }
     double max_nmse_err() override { return 2e-2; }   // CPU: xn quantized to Q8_0
 
-    test_qwen4_hc_post_norm_inject(int64_t n_embd = 2560, int64_t n_lo = 320, int64_t n_tokens = 64)
-        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+    test_qwen4_hc_post_norm_inject(int64_t n_embd = 2560, int64_t n_lo = 320, int64_t n_tokens = 64, ggml_type itype = GGML_TYPE_Q8_0)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), itype(itype) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * inject   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
@@ -5016,7 +5018,7 @@ struct test_qwen4_hc_post_norm_inject : public test_dsv4_hc {
         ggml_set_name(residual, "residual");
         ggml_tensor * gamma    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
         ggml_set_name(gamma, "post");
-        ggml_tensor * wi = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, hc);
+        ggml_tensor * wi = ggml_new_tensor_2d(ctx, itype, n_embd*hc, hc);
         ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, n_lo);
 
         ggml_tensor * w = ggml_sigmoid(ctx, ggml_scale(ctx, inject, 1.0f/hc));
@@ -11483,6 +11485,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : { 9, 64, 300 }) {
         test_cases.emplace_back(new test_qwen4_hc_norm_inject(2560, 320, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_post_norm_inject(2560, 320, n_tokens));
+        test_cases.emplace_back(new test_qwen4_hc_norm_inject(2560, 320, n_tokens, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_qwen4_hc_post_norm_inject(2560, 320, n_tokens, GGML_TYPE_F32));
     }
     // transposed windows of a padded matrix (qwen4exp's PLE conv at a prompt batch: 9 columns of history)
     test_cases.emplace_back(new test_cont_window_t(37, 70, 9, 3));
@@ -12822,6 +12826,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 6, 4096, 5120, {1, 1}, {1, 1}));
+    // a dense product of a prompt batch (RDNA2: rocBLAS)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 640, 2048, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 640, 2048, 2560, {1, 1}, {1, 1}));
+    // more inputs than outputs (RDNA2: F32 accumulation)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1280, 1536, 3072, {1, 1}, {1, 1}));
 
     // SIMD K boundaries, including tails shorter than one vector.
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
@@ -14156,6 +14165,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_qsa_select_tiles(n_kv, 512, 4, 2048, 16, true, true, GGML_TYPE_F16,  GGML_TYPE_F16,  2));
         test_cases.emplace_back(new test_qsa_select_tiles(n_kv, 512, 4, 2048, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2));
     }
+    // tiles of 8 queries (the tile kernel without matrix cores)
+    test_cases.emplace_back(new test_qsa_select_tiles(131072, 512, 4, 4096, 8, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2));
     // a whole ubatch of the 256k configuration
     test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 9536, 16, true, true, GGML_TYPE_F16,  GGML_TYPE_F16,  2));
     test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 9536, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2));

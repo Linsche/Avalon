@@ -1159,7 +1159,23 @@ static int32_t qsa_tile_cols(int64_t n_kv) {
         const int64_t be = ggml_moe_cache.qsa_query_min_kv ? ggml_moe_cache.qsa_query_min_kv() : 0;
         return e ? (int64_t) atoll(e) : be > 0 ? be : (int64_t) 32768;
     }();
-    return forced ? forced : n_kv > min_kv ? 1 : 16;
+    // the tiles' width the GPU backends ask for: 8 on RDNA2 (ggml_backend_qsa_tile_cols, a smaller union per tile for its
+    // tile kernel), else 16
+    static const int32_t tiles = [] {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || !reg) {
+                continue;
+            }
+            auto * fn = (int (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_qsa_tile_cols");
+            if (fn && fn() == 8) {
+                return 8;
+            }
+        }
+        return 16;
+    }();
+    return forced ? forced : n_kv > min_kv ? 1 : tiles;
 }
 
 // the blocks this ubatch completes or regroups, re-pooled into the cache

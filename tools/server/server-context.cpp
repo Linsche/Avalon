@@ -355,7 +355,13 @@ struct server_slot {
             return false;
         }
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        // a short prompt is read again faster than its state is saved (LLAMA_SERVER_CACHE_MIN_TOKENS, 0: save all)
+        static const size_t min_tokens = getenv("LLAMA_SERVER_CACHE_MIN_TOKENS") ? (size_t) atoll(getenv("LLAMA_SERVER_CACHE_MIN_TOKENS")) : 1024;
+        if (prompt.tokens.size() < min_tokens) {
+            return false;
+        }
+
+        const size_t cur_size_tgt =          llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;

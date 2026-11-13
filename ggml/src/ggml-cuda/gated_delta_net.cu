@@ -6,11 +6,11 @@
 #include "gdn-wmma.cuh"
 #include "ggml-backend-impl.h"
 
-template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp = gdn_cols_per_warp, bool replay = false>
+template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp = gdn_cols_per_warp, bool replay = false, bool blocked = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const gated_delta_net_args a) {
-    gated_delta_net_body<S_v, KDA, keep_rs_t, cols_per_warp, replay>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.y,
-                                                                      blockDim.y, threadIdx.x);
+    gated_delta_net_body<S_v, KDA, keep_rs_t, cols_per_warp, replay, blocked>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.y,
+                                                                               blockDim.y, threadIdx.x);
 }
 
 template <bool KDA, bool keep_rs_t, bool replay>
@@ -33,6 +33,12 @@ static void launch_gated_delta_net(
     // one-token passes -0.4 %; from 3 tokens on, four columns are as fast or faster)
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const int cols_per_warp = n_tokens == 1 ? 1 : gdn_cols_per_warp;
+    // RDNA2, a prompt batch whose value heads share key heads (qwen4exp: 48 over 16): a lane holds consecutive rows, k and q read as float4
+    // RX 6800, 2048 tokens: 3.97 -> 3.49 ms, 9536 tokens: 22.3 -> 16.2 ms; slower with a key head per value head. GGML_CUDA_GDN_BLOCKED=0: off
+    static const bool blocked_on = !getenv("GGML_CUDA_GDN_BLOCKED") || atoi(getenv("GGML_CUDA_GDN_BLOCKED")) != 0;
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool blocked = blocked_on && GGML_CUDA_CC_IS_RDNA2(cc) && S_v == 128 && n_tokens >= 64 && neqk1 < H &&
+        (uintptr_t) q_d % 16 == 0 && (uintptr_t) k_d % 16 == 0 && sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0;
     int num_warps = 4;
     while (num_warps > 1 && H*n_seqs*(S_v / (cols_per_warp * num_warps)) < nsm) {
         num_warps /= 2;
@@ -68,6 +74,10 @@ static void launch_gated_delta_net(
             break;
         }
         case 128: {
+            if (blocked) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, gdn_cols_per_warp, replay, true>, launch_params, a);
+                break;
+            }
             ggml_cuda_kernel_launch(cols_per_warp == 1 ? gated_delta_net_cuda<128, KDA, keep_rs_t, 1, replay> : gated_delta_net_cuda<128, KDA, keep_rs_t, gdn_cols_per_warp, replay>, launch_params, a);
             break;
         }

@@ -638,7 +638,7 @@ static bool ggml_cuda_fattn_tile_mask_arch(const int cc) {
 bool ggml_cuda_fattn_tile_mask_supported() {
     const ggml_cuda_device_info & info = ggml_cuda_info();
     for (int i = 0; i < info.device_count; i++) {
-        if (!ggml_cuda_fattn_tile_mask_arch(info.devices[i].cc)) {
+        if (!ggml_cuda_fattn_tile_mask_arch(info.devices[i].cc) && !ggml_cuda_qsa_tile_mask_tile_kernel(info.devices[i].cc)) {
             return false;
         }
     }
@@ -739,7 +739,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         const bool ok = ggml_cuda_fattn_tile_mask_arch(cc) && gqa_opt_applies && logit_softcap == 0.0f && K->ne[0] == 256 && V->ne[0] == 256 &&
             gqa_ratio % 4 == 0 && gqa_ratio % 8 != 0 && Q->ne[1] > 8 && Q->ne[3] == 1 && (mask->ne[1] == 16 || mask->ne[1] == 8 || mask->ne[1] == 1);
-        return ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        if (ok) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        // without matrix cores: the tile kernel, a block per tile and 2 (or 4) heads
+        float max_bias = 0.0f;
+        memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+        const bool ok_tile = ggml_cuda_qsa_tile_mask_tile_kernel(cc) && max_bias == 0.0f && logit_softcap == 0.0f && K->ne[0] == 256 &&
+            V->ne[0] == 256 && Q->ne[2] % K->ne[2] == 0 && Q->ne[3] == 1 && K->ne[3] == 1 &&
+            ((mask->ne[1] == 16 && gqa_ratio % 2 == 0) || (mask->ne[1] == 8 && gqa_ratio % 4 == 0));
+        return ok_tile ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
     }
 
     if (mask && mask->ne[2] != 1) {

@@ -712,7 +712,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                           eps, stream, img);
 }
 
-// rms_norm(x) * w and a product of it with few rows (qwen4exp's hyper-connection inject: 10240 x 4, Q8_0), a block per
+// rms_norm(x) * w and a product of it with few rows (qwen4exp's hyper-connection inject: 10240 x 4, Q8_0 or F32), a block per
 // token over its nrows rows: the norm as rms_norm_f32 computes it (1024 threads, a float4 each, the same reduction: the
 // same bits), then each value times the dequantized weights, accumulated in F32 and reduced once per output. The
 // product (a cuBLAS or MMQ launch over the whole activation for 4 outputs) is not made
@@ -733,9 +733,9 @@ struct rms_norm_inject_post {
     bool x16 = false, dst16 = false;
 };
 
-template <int block_size, int n_out, bool post = false>
+template <int block_size, int n_out, bool post = false, bool wf32 = false>
 static __global__ void __launch_bounds__(block_size) rms_norm_mul_inject_f32(
-        const float * x, const float * w, float * dst, const ggml_cuda_img img, const block_q8_0 * wq, const int64_t wq_s1,
+        const float * x, const float * w, float * dst, const ggml_cuda_img img, const void * wq, const int64_t wq_s1,
         float * inj, const int ncols, const int nrows, const int64_t sx1, const int64_t sx2, const float eps,
         const rms_norm_inject_post pp = rms_norm_inject_post()) {
     const int64_t t   = blockIdx.x;
@@ -807,11 +807,16 @@ static __global__ void __launch_bounds__(block_size) rms_norm_mul_inject_f32(
             const int kq = k % QK8_0;
 #pragma unroll
             for (int o = 0; o < n_out; o++) {
-                const block_q8_0 * b = wq + o*wq_s1 + kb;
-                const float d = __half2float(b->d);
-                // the block is 34 bytes: its codes are 2-byte aligned only, read them one by one
-                const int8_t * q = b->qs + kq;
-                acc[o] += d * (r.x*q[0] + r.y*q[1] + r.z*q[2] + r.w*q[3]);
+                if constexpr (wf32) {
+                    const float4 m4 = *((const float4 *) ((const float *) wq + o*wq_s1 + k));
+                    acc[o] += r.x*m4.x + r.y*m4.y + r.z*m4.z + r.w*m4.w;
+                } else {
+                    const block_q8_0 * b = (const block_q8_0 *) wq + o*wq_s1 + kb;
+                    const float d = __half2float(b->d);
+                    // the block is 34 bytes: its codes are 2-byte aligned only, read them one by one
+                    const int8_t * q = b->qs + kq;
+                    acc[o] += d * (r.x*q[0] + r.y*q[1] + r.z*q[2] + r.w*q[3]);
+                }
             }
         }
         __syncthreads();   // s_sum is reused by the next reduction
@@ -824,6 +829,18 @@ static __global__ void __launch_bounds__(block_size) rms_norm_mul_inject_f32(
         }
         __syncthreads();
     }
+}
+
+struct rms_norm_mul_inject_args {
+    const float * x; const float * w; float * dst; ggml_cuda_img img; const void * wq; int64_t wq_s1; float * inj;
+    int ncols; int nrows; int64_t sx1; int64_t sx2; float eps; rms_norm_inject_post pp; unsigned n_tokens; cudaStream_t stream;
+};
+
+template <int n_out, bool post, bool wf32>
+static void rms_norm_mul_inject_launch(const rms_norm_mul_inject_args & a) {
+    constexpr int block_size = 1024;
+    rms_norm_mul_inject_f32<block_size, n_out, post, wf32><<<dim3(a.n_tokens), block_size, 32 * sizeof(float), a.stream>>>(
+        a.x, a.w, a.dst, a.img, a.wq, a.wq_s1, a.inj, a.ncols, a.nrows, a.sx1, a.sx2, a.eps, a.pp);
 }
 
 bool ggml_cuda_rms_norm_mul_inject_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul, const ggml_tensor * mm) {
@@ -840,8 +857,10 @@ bool ggml_cuda_rms_norm_mul_inject_supported(const ggml_tensor * rms_norm, const
         mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) && ggml_are_same_shape(mul, x) && ggml_cuda_is_aligned(mul, 16) &&
         yr == mul && y->view_offs == 0 && ggml_is_contiguous(y) && y->ne[0] == ncols * x->ne[1] && y->ne[1] == x->ne[2] &&
         ggml_nrows(y) == x->ne[2] &&
-        wq->type == GGML_TYPE_Q8_0 && wq->ne[0] == y->ne[0] && (wq->ne[1] == 4 || wq->ne[1] == 8) && ggml_is_matrix(wq) &&
-        wq->nb[1] % sizeof(block_q8_0) == 0 && (int64_t) ggml_nelements(x) < INT32_MAX &&
+        wq->ne[0] == y->ne[0] && (wq->ne[1] == 4 || wq->ne[1] == 8) && ggml_is_matrix(wq) &&
+        ((wq->type == GGML_TYPE_Q8_0 && wq->nb[1] % sizeof(block_q8_0) == 0) ||
+         (wq->type == GGML_TYPE_F32 && wq->nb[0] == sizeof(float) && wq->nb[1] % 16 == 0 && ggml_cuda_is_aligned(wq, 16))) &&
+        (int64_t) ggml_nelements(x) < INT32_MAX &&
         mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) && x->ne[2] <= INT32_MAX;
 }
 
@@ -871,25 +890,19 @@ void ggml_cuda_op_rms_norm_mul_inject(ggml_backend_cuda_context & ctx, const ggm
     const ggml_tensor * wq = mm->src[0];
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
-    constexpr int block_size = 1024;
-    const dim3 grid((unsigned) x->ne[2]);
-    const int64_t wq_s1 = wq->nb[1] / sizeof(block_q8_0);
+    const bool wf32 = wq->type == GGML_TYPE_F32;
+    const rms_norm_mul_inject_args a = {
+        (const float *) x->data, (const float *) w->data, (float *) mul->data, img, wq->data,
+        (int64_t) (wq->nb[1] / (wf32 ? sizeof(float) : sizeof(block_q8_0))), (float *) mm->data, (int) x->ne[0], (int) x->ne[1],
+        (int64_t) (x->nb[1] / sizeof(float)), (int64_t) (x->nb[2] / sizeof(float)), eps, pp, (unsigned) x->ne[2], ctx.stream()
+    };
     if (post) {
         GGML_ASSERT(wq->ne[1] == 4);
-        rms_norm_mul_inject_f32<block_size, 4, true><<<grid, block_size, 32 * sizeof(float), ctx.stream()>>>(
-            (const float *) x->data, (const float *) w->data, (float *) mul->data, img, (const block_q8_0 *) wq->data, wq_s1,
-            (float *) mm->data, (int) x->ne[0], (int) x->ne[1], (int64_t) (x->nb[1] / sizeof(float)),
-            (int64_t) (x->nb[2] / sizeof(float)), eps, pp);
+        wf32 ? rms_norm_mul_inject_launch<4, true, true>(a) : rms_norm_mul_inject_launch<4, true, false>(a);
     } else if (wq->ne[1] == 4) {
-        rms_norm_mul_inject_f32<block_size, 4><<<grid, block_size, 32 * sizeof(float), ctx.stream()>>>(
-            (const float *) x->data, (const float *) w->data, (float *) mul->data, img, (const block_q8_0 *) wq->data, wq_s1,
-            (float *) mm->data, (int) x->ne[0], (int) x->ne[1], (int64_t) (x->nb[1] / sizeof(float)),
-            (int64_t) (x->nb[2] / sizeof(float)), eps, pp);
+        wf32 ? rms_norm_mul_inject_launch<4, false, true>(a) : rms_norm_mul_inject_launch<4, false, false>(a);
     } else {
-        rms_norm_mul_inject_f32<block_size, 8><<<grid, block_size, 32 * sizeof(float), ctx.stream()>>>(
-            (const float *) x->data, (const float *) w->data, (float *) mul->data, img, (const block_q8_0 *) wq->data, wq_s1,
-            (float *) mm->data, (int) x->ne[0], (int) x->ne[1], (int64_t) (x->nb[1] / sizeof(float)),
-            (int64_t) (x->nb[2] / sizeof(float)), eps, pp);
+        wf32 ? rms_norm_mul_inject_launch<8, false, true>(a) : rms_norm_mul_inject_launch<8, false, false>(a);
     }
     CUDA_CHECK(cudaGetLastError());
 }

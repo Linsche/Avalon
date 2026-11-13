@@ -402,6 +402,12 @@ static bool turing_mma_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING;
 }
 
+// RDNA without matrix cores: the tile kernel reads the QSA tile mask (GGML_CUDA_QSA_TILE_KERNEL=0: off, the model keeps the dense slices)
+static bool ggml_cuda_qsa_tile_mask_tile_kernel(const int cc) {
+    static const bool on = !getenv("GGML_CUDA_QSA_TILE_KERNEL") || atoi(getenv("GGML_CUDA_QSA_TILE_KERNEL")) != 0;
+    return on && GGML_CUDA_CC_IS_RDNA(cc) && !amd_wmma_available(cc);
+}
+
 static bool ampere_mma_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
 }

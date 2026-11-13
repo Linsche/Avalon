@@ -765,6 +765,15 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         return false;
     }
 
+    // RDNA2 (no matrix cores): a dense matrix of a prompt batch through rocBLAS, whose FP16 GEMM is tuned there (RX 6800,
+    // 26k prefill: 729 -> 780 t/s, the same answers). GGML_CUDA_RDNA2_BLAS_MIN=N: from N columns (0: never)
+    if (GGML_CUDA_CC_IS_RDNA2(cc) && n_experts == 0) {
+        static const int64_t blas_min = getenv("GGML_CUDA_RDNA2_BLAS_MIN") ? atoll(getenv("GGML_CUDA_RDNA2_BLAS_MIN")) : 1024;
+        if (blas_min > 0 && ne11 >= blas_min) {
+            return false;
+        }
+    }
+
     return (!GGML_CUDA_CC_IS_CDNA(cc)) || ne11 < MMQ_DP4A_MAX_BATCH_SIZE;
 }
 

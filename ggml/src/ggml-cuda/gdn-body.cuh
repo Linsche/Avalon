@@ -27,7 +27,7 @@ struct gated_delta_net_args {
 };
 
 // head h_idx, sequence, column block bz, warp ty of nwarps, lane
-template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp, bool replay>
+template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp, bool replay, bool blocked = false>
 static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_net_args & a, const uint32_t h_idx,
         const uint32_t sequence, const uint32_t bz, const int ty, const int nwarps, const int lane_) {
     auto q = a.q;
@@ -72,6 +72,10 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
     const int col_in_warp = lane / lanes_per_col;              // column slot within the warp
     const int lane_in_col = lane - col_in_warp * lanes_per_col;  // lane within the column's reduction segment
     const int col = (bz * nwarps + ty) * cols_per_warp + col_in_warp;
+    // the state row r of this lane: every lanes_per_col-th row, or (blocked) rows_per_lane consecutive rows, k and q read as float4
+    const auto row_of = [&](const int r) {
+        return blocked ? lane_in_col * rows_per_lane + r : r * lanes_per_col + lane_in_col;
+    };
 
     const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
     const uint32_t iq3 = fastdiv(sequence, rq3_magic);
@@ -94,7 +98,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
     ggml_cuda_pdl_sync();
 #pragma unroll
     for (int r = 0; r < rows_per_lane; r++) {
-        const int i = r * lanes_per_col + lane_in_col;
+        const int i = row_of(r);
         s_shard[r]  = curr_state[i];
     }
 
@@ -119,7 +123,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             float k_reg[rows_per_lane];
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r] = k_t[r * lanes_per_col + lane_in_col];
+                k_reg[r] = k_t[row_of(r)];
             }
             float kv_shard = 0.0f;
             float g_val    = 0.0f;
@@ -132,7 +136,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             } else {
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
-                    const int i = r * lanes_per_col + lane_in_col;
+                    const int i = row_of(r);
                     kv_shard += expf(g_t[i]) * s_shard[r] * k_reg[r];
                 }
             }
@@ -148,7 +152,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
                 const float delta_col = (v_col - kv_col) * beta_val;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
-                    const int i = r * lanes_per_col + lane_in_col;
+                    const int i = row_of(r);
                     s_shard[r] = expf(g_t[i]) * s_shard[r] + k_reg[r] * delta_col;
                 }
             }
@@ -156,7 +160,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
         if (defer) {
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                const int i          = r * lanes_per_col + lane_in_col;
+                const int i          = row_of(r);
                 state[col * S_v + i] = s_shard[r];
             }
         }
@@ -176,11 +180,23 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
         // Cache k and q in registers
         float k_reg[rows_per_lane];
         float q_reg[rows_per_lane];
+        if constexpr (blocked) {
+            const float4 * k4 = (const float4 *) (k_t + lane_in_col * rows_per_lane);
+            const float4 * q4 = (const float4 *) (q_t + lane_in_col * rows_per_lane);
 #pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i = r * lanes_per_col + lane_in_col;
-            k_reg[r] = k_t[i];
-            q_reg[r] = q_t[i];
+            for (int r = 0; r < rows_per_lane / 4; r++) {
+                const float4 kk = k4[r];
+                const float4 qq = q4[r];
+                k_reg[4*r] = kk.x; k_reg[4*r + 1] = kk.y; k_reg[4*r + 2] = kk.z; k_reg[4*r + 3] = kk.w;
+                q_reg[4*r] = qq.x; q_reg[4*r + 1] = qq.y; q_reg[4*r + 2] = qq.z; q_reg[4*r + 3] = qq.w;
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = row_of(r);
+                k_reg[r] = k_t[i];
+                q_reg[r] = q_t[i];
+            }
         }
 
         if constexpr (replay) {
@@ -192,7 +208,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
                 if (first && (int64_t) h_idx < rp.n_k_heads) {
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
-                        row[h_idx * S_v + r * lanes_per_col + lane_in_col] = k_reg[r];
+                        row[h_idx * S_v + row_of(r)] = k_reg[r];
                     }
                 }
                 if (lane_in_col == 0) {
@@ -202,7 +218,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
                     if (first) {
 #pragma unroll
                         for (int r = 0; r < rows_per_lane; r++) {
-                            const int i = r * lanes_per_col + lane_in_col;
+                            const int i = row_of(r);
                             row[off_g + h_idx * S_v + i] = g_t[i];
                         }
                     }
@@ -248,7 +264,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             float kv_shard = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                const int i = r * lanes_per_col + lane_in_col;
+                const int i = row_of(r);
                 kv_shard += expf(g_t[i]) * s_shard[r] * k_reg[r];
             }
 
@@ -262,7 +278,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                const int i = r * lanes_per_col + lane_in_col;
+                const int i = row_of(r);
                 s_shard[r]  = expf(g_t[i]) * s_shard[r] + k_reg[r] * delta_col;
                 attn_partial += s_shard[r] * q_reg[r];
             }
@@ -284,7 +300,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
                 float * curr_state = state + target_slot * state_slot_stride;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
-                    const int i = r * lanes_per_col + lane_in_col;
+                    const int i = row_of(r);
                     curr_state[col * S_v + i] = s_shard[r];
                 }
             }
@@ -295,7 +311,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
         if (!defer) {
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                const int i          = r * lanes_per_col + lane_in_col;
+                const int i          = row_of(r);
                 state[col * S_v + i] = s_shard[r];
             }
         }

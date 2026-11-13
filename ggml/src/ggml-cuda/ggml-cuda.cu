@@ -2123,6 +2123,17 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         }
     }
 
+    // RDNA2: F16 in and out with F32 accumulation for a product of more inputs than outputs (qwen4exp's ssm_out and attn_output, 6144 -> 2560)
+    // rocBLAS's F16 kernel is slow for this shape (RX 6800, 3750 tokens: 8.2 -> 5.1 ms), it is the faster one for the other shapes
+    // GGML_CUDA_RDNA2_F16_ACC32=0: off
+    static const bool rdna2_acc32 = !getenv("GGML_CUDA_RDNA2_F16_ACC32") || atoi(getenv("GGML_CUDA_RDNA2_F16_ACC32")) != 0;
+    if (rdna2_acc32 && GGML_CUDA_CC_IS_RDNA2(cc) && compute_type == GGML_TYPE_F16 && !prefer_f32_output &&
+            ne12 == 1 && ne13 == 1 && ne01 >= 1024 && ne10 > ne01) {
+        cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
+        alpha = batched_mul_mat_traits<GGML_TYPE_F32>::get_alpha();
+        beta = batched_mul_mat_traits<GGML_TYPE_F32>::get_beta();
+    }
+
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
@@ -7651,6 +7662,35 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     graph_tokens = n->src[0]->ne[1];
                 }
             }
+            // DIAGNOSTIC (GGML_CUDA_NODE_TIMING=1): the stream synchronized after every unit, the time by op and name of a graph of 1024 tokens or more
+            static const bool nt_on = getenv("GGML_CUDA_NODE_TIMING") && atoi(getenv("GGML_CUDA_NODE_TIMING")) != 0;
+            static std::map<std::string, std::pair<int64_t, int64_t>> nt_acc;
+            static int64_t nt_tokens = 0;
+            // GGML_CUDA_NODE_TIMING_MIN=N: graphs of N tokens or more (1024); below 1024 the sum of 200 graphs
+            static const int64_t nt_min = getenv("GGML_CUDA_NODE_TIMING_MIN") ? atoll(getenv("GGML_CUDA_NODE_TIMING_MIN")) : 1024;
+            static int64_t nt_graphs = 0;
+            if (nt_on && !nt_acc.empty() && (nt_tokens >= 1024 || ++nt_graphs % 200 == 0)) {
+                std::vector<std::pair<int64_t, std::string>> v;
+                int64_t total = 0;
+                for (const auto & e : nt_acc) {
+                    v.push_back({e.second.first, e.first});
+                    total += e.second.first;
+                }
+                std::sort(v.rbegin(), v.rend());
+                GGML_LOG_INFO("node timing (%lld tokens): %.1f ms\n", (long long) nt_tokens, total / 1000.0);
+                for (size_t k = 0; k < v.size() && k < 24; k++) {
+                    GGML_LOG_INFO("node timing: %8.1f ms %5.1f %% x%lld %s\n", v[k].first / 1000.0, 100.0 * v[k].first / total,
+                        (long long) nt_acc[v[k].second].second, v[k].second.c_str());
+                }
+                nt_acc.clear();
+            }
+            const bool nt = nt_on && graph_tokens >= nt_min;
+            nt_tokens = graph_tokens;
+            int64_t nt_t0 = 0;
+            if (nt) {
+                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                nt_t0 = ggml_time_us();
+            }
             cuda_ctx->mk = nullptr;
             if (mk_enabled && graph_tokens <= mk_max_tokens) {
                 if (!cuda_ctx->mk_owned) {
@@ -7660,6 +7700,30 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_mk_begin_graph(cuda_ctx->mk, cgraph);
             }
             const auto written = [&](int first, int last) {
+                if (nt) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    const int64_t t1 = ggml_time_us();
+                    std::string key = std::string(ggml_op_name(cgraph->nodes[first]->op)) + " ";
+                    for (const char * c = cgraph->nodes[first]->name; *c; c++) {
+                        if (*c < '0' || *c > '9') {
+                            key += *c;
+                        }
+                    }
+                    key += " (" + std::to_string(last - first + 1) + " nodes)";
+                    static const bool nt_shape = getenv("GGML_CUDA_NODE_TIMING_SHAPE") != nullptr;
+                    for (int k = first; nt_shape && k <= last; k++) {
+                        const ggml_tensor * n = cgraph->nodes[k];
+                        if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID && n->op != GGML_OP_FLASH_ATTN_EXT) {
+                            continue;
+                        }
+                        key += std::string(" ") + ggml_op_name(n->op) + " " + n->src[0]->name + ":" + ggml_type_name(n->src[0]->type);
+                        key += " [" + std::to_string(n->src[0]->ne[0]) + "," + std::to_string(n->src[0]->ne[1]) + "," + std::to_string(n->src[0]->ne[2]) + "]";
+                        key += " x " + std::string(ggml_type_name(n->src[1]->type)) + " [" + std::to_string(n->src[1]->ne[0]) + "," + std::to_string(n->src[1]->ne[2]) + "]";
+                    }
+                    nt_acc[key].first += t1 - nt_t0;
+                    nt_acc[key].second++;
+                    nt_t0 = t1;
+                }
                 if (depchain) {
                     units.push_back({first, last});
                 }
@@ -9900,8 +9964,22 @@ static void ggml_backend_cuda_set_weights_read_once(ggml_backend_t backend, bool
     }
 }
 
+// the queries per tile of the QSA tile mask: 8 if a device reads it with the tile kernel (RX 6800, 26k prefill: 803 -> 840 t/s)
+static int ggml_backend_cuda_qsa_tile_cols(void) {
+    const ggml_cuda_device_info & info = ggml_cuda_info();
+    for (int i = 0; i < info.device_count; i++) {
+        if (ggml_cuda_qsa_tile_mask_tile_kernel(info.devices[i].cc)) {
+            return 8;
+        }
+    }
+    return 16;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_qsa_tile_cols") == 0) {
+        return (void *)ggml_backend_cuda_qsa_tile_cols;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
