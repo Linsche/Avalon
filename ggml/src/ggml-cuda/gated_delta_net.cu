@@ -13,6 +13,180 @@ gated_delta_net_cuda(const gated_delta_net_args a) {
                                                                                blockDim.y, threadIdx.x);
 }
 
+// RDNA2, a prompt batch (S_v 128, scalar gate, no replay): four lanes per column, each holding 32 consecutive state rows
+// of two columns in registers (a wave: 4 row groups x 8 lanes x 2 columns, a block of 4 waves 64 columns). The q / k rows,
+// v, gate and beta are staged in LDS gdn_quad_ht tokens at a time, the next chunk read into registers while this one
+// computes, so a token needs no barrier and its k / q rows are read once for two columns. The layout of Strata's
+// gdn_rec_quad2c_kernel (src/prefill/kernels.cu); the sums are added in another order than gated_delta_net_body's.
+constexpr int gdn_quad_ht  = 4;    // tokens per staged chunk
+constexpr int gdn_quad_cb  = 64;   // columns per block
+constexpr int gdn_quad_nt  = 128;  // threads per block
+constexpr int gdn_quad_rs  = 36;   // staged row group stride (32 rows + 4 pad: the 4 groups' reads in other LDS banks)
+
+template <bool keep_rs_t>
+__global__ void __launch_bounds__(gdn_quad_nt, 1) gated_delta_net_quad_cuda(const gated_delta_net_args a) {
+    constexpr int S  = 128;
+    constexpr int HT = gdn_quad_ht;
+    constexpr int CB = gdn_quad_cb;
+    constexpr int PF = HT * 2 * S / 4 / gdn_quad_nt;   // float4 of q / k each thread reads per chunk (2)
+
+    __shared__ __align__(16) float sqk[2][HT][2][4 * gdn_quad_rs];   // [buffer][token][q | k][row group][row]
+    __shared__ float sgb[2][2][HT];                                  // [buffer][gate | beta][token]
+    __shared__ float sv[2][HT][CB];                                  // [buffer][token][column]
+
+    const uint32_t h_idx = blockIdx.x, sequence = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int grp = lane >> 3;                                      // the lane's row group: rows 32*grp .. 32*grp + 31
+    const int cl0 = wave * 16 + (lane & 7), cl1 = cl0 + 8;          // the lane's two columns in the block
+    const int col0 = blockIdx.z * CB + cl0, col1 = blockIdx.z * CB + cl1;
+
+    const int64_t T  = a.n_tokens;
+    const int64_t H  = a.H;
+    const uint32_t iq1 = fastmodulo(h_idx, a.neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, a.rq3_magic);
+
+    const int64_t state_in_offset = (a.state_ids != nullptr ? (int64_t) a.state_ids[sequence] * a.state_row_stride
+                                                            : (int64_t) sequence * H * S * S) + h_idx * S * S;
+    float * state = a.state + (sequence * H + h_idx) * S * S;
+    const float * cs = a.curr_state + state_in_offset;
+    float * attn = a.dst + (sequence * T * H + h_idx) * S;
+
+    const float * qb = a.q + iq3 * a.sq3 + iq1 * a.sq1;
+    const float * kb = a.k + iq3 * a.sq3 + iq1 * a.sq1;
+    const float * vb = a.v + sequence * a.sv3 + h_idx * a.sv1;
+    const int64_t gb0 = sequence * a.sb3 + h_idx * a.sb1;
+
+    // state stored transposed: M[col][i] = S[i][col]
+    float s0[32], s1[32];
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int r = 0; r < 32; ++r) {
+        s0[r] = cs[col0 * S + grp * 32 + r];
+        s1[r] = cs[col1 * S + grp * 32 + r];
+    }
+
+    float4 pf[PF];
+    float pv[2][HT];
+    float pgb = 0.0f;
+    auto fetch = [&](int64_t c) {
+        const int64_t t0 = c * HT;
+#pragma unroll
+        for (int u = 0; u < PF; ++u) {
+            const int i = tid + u * gdn_quad_nt;
+            const int tt = i / (2 * S / 4), rem = i % (2 * S / 4), part = rem / (S / 4), r4 = rem % (S / 4);
+            const int64_t t = t0 + tt;
+            pf[u] = t < T ? *(const float4 *) ((part ? kb : qb) + t * a.sq2 + r4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        if (grp == 0) {
+#pragma unroll
+            for (int tt = 0; tt < HT; ++tt) {
+                const int64_t t = t0 + tt;
+                pv[0][tt] = t < T ? vb[t * a.sv2 + col0] : 0.0f;
+                pv[1][tt] = t < T ? vb[t * a.sv2 + col1] : 0.0f;
+            }
+        }
+        if (tid < 2 * HT) {
+            const int64_t t = t0 + (tid % HT);
+            pgb = t < T ? (tid < HT ? a.g : a.beta)[gb0 + t * a.sb2] : 0.0f;
+        }
+    };
+
+    const int src0 = lane & 7;
+    const int64_t nch = (T + HT - 1) / HT;
+    if (nch > 0) {
+        fetch(0);
+    }
+    for (int64_t c = 0; c < nch; ++c) {
+        const int b = (int) (c & 1);
+        if (grp == 0) {
+#pragma unroll
+            for (int tt = 0; tt < HT; ++tt) {
+                sv[b][tt][cl0] = pv[0][tt];
+                sv[b][tt][cl1] = pv[1][tt];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < PF; ++u) {
+            const int i = tid + u * gdn_quad_nt;
+            const int tt = i / (2 * S / 4), rem = i % (2 * S / 4), part = rem / (S / 4), r4 = rem % (S / 4);
+            const int row = r4 * 4;
+            *(float4 *) &sqk[b][tt][part][(row >> 5) * gdn_quad_rs + (row & 31)] = pf[u];
+        }
+        if (tid < 2 * HT) {
+            sgb[b][tid / HT][tid % HT] = pgb;
+        }
+        // the buffer b was last read two chunks ago, before the previous chunk's barrier
+        __syncthreads();
+        if (c + 1 < nch) {
+            fetch(c + 1);
+        }
+        const int64_t t0 = c * HT;
+        const int nt = (int) (T - t0 < HT ? T - t0 : HT);
+        for (int tt = 0; tt < nt; ++tt) {
+            float k[32], q[32];
+            {
+                const float4 * k4 = (const float4 *) &sqk[b][tt][1][grp * gdn_quad_rs];
+                const float4 * q4 = (const float4 *) &sqk[b][tt][0][grp * gdn_quad_rs];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float4 kk = k4[j], qq = q4[j];
+                    k[4*j] = kk.x; k[4*j + 1] = kk.y; k[4*j + 2] = kk.z; k[4*j + 3] = kk.w;
+                    q[4*j] = qq.x; q[4*j + 1] = qq.y; q[4*j + 2] = qq.z; q[4*j + 3] = qq.w;
+                }
+            }
+            const float g_val = expf(sgb[b][0][tt]);
+            float kv0 = 0.0f, kv1 = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                kv0 = fmaf(s0[r], k[r], kv0);
+                kv1 = fmaf(s1[r], k[r], kv1);
+            }
+            const float kvc0 = __shfl_sync(0xffffffff, kv0, src0, 32) + __shfl_sync(0xffffffff, kv0, src0 + 8, 32) +
+                               __shfl_sync(0xffffffff, kv0, src0 + 16, 32) + __shfl_sync(0xffffffff, kv0, src0 + 24, 32);
+            const float kvc1 = __shfl_sync(0xffffffff, kv1, src0, 32) + __shfl_sync(0xffffffff, kv1, src0 + 8, 32) +
+                               __shfl_sync(0xffffffff, kv1, src0 + 16, 32) + __shfl_sync(0xffffffff, kv1, src0 + 24, 32);
+            const float beta_val = sgb[b][1][tt];
+            const float d0 = (sv[b][tt][cl0] - g_val * kvc0) * beta_val;
+            const float d1 = (sv[b][tt][cl1] - g_val * kvc1) * beta_val;
+            float o0 = 0.0f, o1 = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                s0[r] = fmaf(g_val, s0[r], k[r] * d0);
+                s1[r] = fmaf(g_val, s1[r], k[r] * d1);
+                o0 = fmaf(s0[r], q[r], o0);
+                o1 = fmaf(s1[r], q[r], o1);
+            }
+            const float x = __shfl_sync(0xffffffff, o0, src0, 32) + __shfl_sync(0xffffffff, o0, src0 + 8, 32) +
+                            __shfl_sync(0xffffffff, o0, src0 + 16, 32) + __shfl_sync(0xffffffff, o0, src0 + 24, 32);
+            const float y = __shfl_sync(0xffffffff, o1, src0, 32) + __shfl_sync(0xffffffff, o1, src0 + 8, 32) +
+                            __shfl_sync(0xffffffff, o1, src0 + 16, 32) + __shfl_sync(0xffffffff, o1, src0 + 24, 32);
+            if (grp == 0) {
+                attn[(t0 + tt) * S * H + col0] = x * a.scale;
+                attn[(t0 + tt) * S * H + col1] = y * a.scale;
+            }
+            if constexpr (keep_rs_t) {
+                // slot 0 = the most recent state, slot s = s tokens back
+                const int64_t slot = T - 1 - (t0 + tt);
+                if (slot >= 0 && slot < a.K) {
+                    float * st = state + slot * a.state_slot_stride;
+#pragma unroll
+                    for (int r = 0; r < 32; ++r) {
+                        st[col0 * S + grp * 32 + r] = s0[r];
+                        st[col1 * S + grp * 32 + r] = s1[r];
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (!keep_rs_t) {
+#pragma unroll
+        for (int r = 0; r < 32; ++r) {
+            state[col0 * S + grp * 32 + r] = s0[r];
+            state[col1 * S + grp * 32 + r] = s1[r];
+        }
+    }
+}
+
 template <bool KDA, bool keep_rs_t, bool replay>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -60,6 +234,17 @@ static void launch_gated_delta_net(
         return;
     }
     ggml_cuda_mk_direct(mk, stream);
+
+    // RDNA2 prompt batch: the quad kernel (above). GGML_CUDA_GDN_QUAD=0: the blocked body
+    static const bool quad_on = !getenv("GGML_CUDA_GDN_QUAD") || atoi(getenv("GGML_CUDA_GDN_QUAD")) != 0;
+    if constexpr (!KDA && !replay) {
+        if (blocked && quad_on && warp_size == 32) {
+            const ggml_cuda_kernel_launch_params quad_params = ggml_cuda_kernel_launch_params(
+                dim3(H, n_seqs, S_v / gdn_quad_cb), dim3(gdn_quad_nt, 1, 1), 0, stream);
+            ggml_cuda_kernel_launch(gated_delta_net_quad_cuda<keep_rs_t>, quad_params, a);
+            return;
+        }
+    }
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
     switch (S_v) {
