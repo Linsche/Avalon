@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-qsa-q.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -941,6 +942,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
+            // RDNA2, a QSA tile mask: by query (pool memory, no scheduler scratch)
+            if (ggml_cuda_fattn_qsa_q_applies(dst)) {
+                if (g_fattn_scratch_query) {
+                    *g_fattn_scratch_query = 0;
+                } else {
+                    ggml_cuda_fattn_qsa_q(ctx, dst);
+                }
+                break;
+            }
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
