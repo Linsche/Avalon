@@ -7,7 +7,8 @@
 
 // RDNA2 (no matrix cores): the QSA prompt attention by query instead of by tile. The tile kernel computes every cell of
 // its tile's union list for each of its 8 queries (~6200 cells at 25k, of which a query chose ~2050); here a wave takes
-// one query and one K/V head (its 12 Q heads) and reads only the cells that query chose, compacted from the tile mask.
+// one query and a group of the Q heads of one K/V head (all 12 of Qwen3.8's, any GQA ratio by groups of up to 16) and
+// reads only the cells that query chose, compacted from the tile mask.
 //   QK: a lane per cell, the K rows staged through the wave's LDS by slices of 64 dims (coalesced loads), q from SGPRs
 //   PV: a lane per 8 dims, the probabilities of two cells packed as a half2 and broadcast with readlane
 
@@ -18,7 +19,6 @@
 #endif
 
 static constexpr int qsa_q_D   = 256;
-static constexpr int qsa_q_G   = 12;   // Q heads per K/V head
 static constexpr int qsa_q_WPB = 2;    // waves per block
 
 typedef _Float16 qsa_q_h2 __attribute__((ext_vector_type(2)));
@@ -83,21 +83,25 @@ static __global__ void k_qsa_q_conv(const char * __restrict__ Q, _Float16 * __re
 #endif
 }
 
+// G: the Q heads of a wave (a divisor of the GQA ratio); grid y: K/V head x group of G heads
+template <int G>
 static __global__ void __launch_bounds__(32*qsa_q_WPB) k_qsa_q_attn(const _Float16 * __restrict__ Qh, const char * __restrict__ K,
         const char * __restrict__ V, const int32_t * __restrict__ cells, const half * __restrict__ bias,
         const int32_t * __restrict__ counts, float * __restrict__ dst, const size_t sk1, const size_t sk2, const size_t sv1,
-        const size_t sv2, const int64_t cap, const int n_q, const int n_head) {
+        const size_t sv2, const int64_t cap, const int n_q, const int n_head, const int ratio) {
 #if QSA_Q_DEVICE
-    constexpr int D = qsa_q_D, G = qsa_q_G;
+    constexpr int D = qsa_q_D;
     __shared__ uint4 ks[qsa_q_WPB][32][9];   // 32 rows of 64 dims (8 x 16 B) + 16 B of padding
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
     const int t    = blockIdx.x*qsa_q_WPB + wave;
-    const int g    = blockIdx.y;
+    const int n_grp = ratio / G;
+    const int g     = blockIdx.y / n_grp;                  // K/V head
+    const int h0    = g*ratio + (blockIdx.y % n_grp)*G;    // first Q head
     if (t >= n_q) {
         return;
     }
-    const uint32_t * qb  = (const uint32_t *) (Qh + ((size_t) t*n_head + g*G)*D);   // uniform: scalar loads
+    const uint32_t * qb  = (const uint32_t *) (Qh + ((size_t) t*n_head + h0)*D);   // uniform: scalar loads
     const int32_t  * lst = cells + (size_t) t*cap;
     const half     * bs  = bias ? bias + (size_t) t*cap : nullptr;
     const int        n   = counts[t];
@@ -220,12 +224,12 @@ static __global__ void __launch_bounds__(32*qsa_q_WPB) k_qsa_q_attn(const _Float
             sum += __shfl_xor(sum, o, 32);
         }
         const float inv = sum > 0.0f ? 1.0f/sum : 0.0f;
-        float4 * o = (float4 *) (dst + ((size_t) t*n_head + g*G + h)*D + 8*lane);
+        float4 * o = (float4 *) (dst + ((size_t) t*n_head + h0 + h)*D + 8*lane);
         o[0] = make_float4(acc[h][0]*inv, acc[h][1]*inv, acc[h][2]*inv, acc[h][3]*inv);
         o[1] = make_float4(acc[h][4]*inv, acc[h][5]*inv, acc[h][6]*inv, acc[h][7]*inv);
     }
 #else
-    GGML_UNUSED_VARS(Qh, K, V, cells, bias, counts, dst, sk1, sk2, sv1, sv2, cap, n_q, n_head);
+    GGML_UNUSED_VARS(Qh, K, V, cells, bias, counts, dst, sk1, sk2, sv1, sv2, cap, n_q, n_head, ratio);
     NO_DEVICE_CODE;
 #endif
 }
@@ -234,13 +238,13 @@ static __global__ void __launch_bounds__(32*qsa_q_WPB) k_qsa_q_attn(const _Float
 static __global__ void k_qsa_q_ref(const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
         const int32_t * __restrict__ cells, const half * __restrict__ bias, const int32_t * __restrict__ counts,
         float * __restrict__ dst, const size_t q1, const size_t q2, const size_t sk1, const size_t sk2, const size_t sv1,
-        const size_t sv2, const int64_t cap, const int n_head, const float scale) {
+        const size_t sv2, const int64_t cap, const int n_head, const int ratio, const float scale) {
 #if QSA_Q_DEVICE
     constexpr int D = qsa_q_D;
     extern __shared__ float sm[];
     float * q  = sm;
     float * sc = sm + D;
-    const int t = blockIdx.x, h = blockIdx.y, g = h / qsa_q_G, tid = threadIdx.x;
+    const int t = blockIdx.x, h = blockIdx.y, g = h / ratio, tid = threadIdx.x;
     q[tid] = ((const float *) (Q + t*q1 + h*q2))[tid] * scale;
     __syncthreads();
     const int n = counts[t];
@@ -265,7 +269,7 @@ static __global__ void k_qsa_q_ref(const char * __restrict__ Q, const char * __r
     }
     dst[((size_t) t*n_head + h)*D + tid] = n > 0 ? o/sum : 0.0f;
 #else
-    GGML_UNUSED_VARS(Q, K, V, cells, bias, counts, dst, q1, q2, sk1, sk2, sv1, sv2, cap, n_head, scale);
+    GGML_UNUSED_VARS(Q, K, V, cells, bias, counts, dst, q1, q2, sk1, sk2, sv1, sv2, cap, n_head, ratio, scale);
     NO_DEVICE_CODE;
 #endif
 }
@@ -280,7 +284,7 @@ bool ggml_cuda_fattn_qsa_q_applies(const ggml_tensor * dst) {
     return on && GGML_CUDA_CC_IS_RDNA2(cc) && mask && mask->op == GGML_OP_QSA_SELECT &&
         ggml_get_op_params_i32(mask, 1) == GGML_QSA_SELECT_TILE_MASK && ggml_is_contiguous(mask) && mask->type == GGML_TYPE_F16 &&
         dst->src[4] == nullptr && max_bias == 0.0f && logit_softcap == 0.0f && Q->type == GGML_TYPE_F32 &&
-        Q->ne[0] == qsa_q_D && K->ne[0] == qsa_q_D && V->ne[0] == qsa_q_D && K->ne[2]*qsa_q_G == Q->ne[2] &&
+        Q->ne[0] == qsa_q_D && K->ne[0] == qsa_q_D && V->ne[0] == qsa_q_D && Q->ne[2] % K->ne[2] == 0 &&
         Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 && ggml_is_contiguous(dst) &&
         mask->ne[2]*mask->ne[1] >= Q->ne[1];
 }
@@ -339,6 +343,15 @@ static void qsa_q_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float 
 
     // by slices of queries: the pool memory stays ~25 MB whatever the batch (by positions the mask is 0 / -inf: no bias)
     const bool    need_bias = mask->src[2] && mask->src[2]->type != GGML_TYPE_I32;
+    // the Q heads of a K/V head by groups of the largest of these that divides the ratio (registers: up to 16 per wave)
+    const int ratio = n_head / (int) K->ne[2];
+    int heads = 1;
+    for (const int c : {16, 12, 8, 6, 4, 2}) {
+        if (ratio % c == 0) {
+            heads = c;
+            break;
+        }
+    }
     const int64_t n_slice   = std::min<int64_t>(n_q, 1024);
     ggml_cuda_pool_alloc<_Float16> Qh(pool, n_slice*n_head*qsa_q_D);
     ggml_cuda_pool_alloc<int32_t>  cells(pool, n_slice*cap);
@@ -358,11 +371,22 @@ static void qsa_q_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float 
         if (reference) {
             k_qsa_q_ref<<<dim3((unsigned) nq, (unsigned) n_head, 1), qsa_q_D, (qsa_q_D + cap)*sizeof(float), stream>>>(
                 Qs, K_data, V_data, cells.get(), need_bias ? bias.get() : nullptr, counts.get(), Os, Q->nb[1], Q->nb[2], sk1, sk2,
-                sv1, sv2, cap, n_head, scale);
+                sv1, sv2, cap, n_head, ratio, scale);
         } else {
             k_qsa_q_conv<<<(unsigned) nq, 256, 0, stream>>>(Qs, Qh.get(), Q->nb[1], Q->nb[2], n_head, scale);
-            k_qsa_q_attn<<<dim3(nb, (unsigned) K->ne[2], 1), 32*qsa_q_WPB, 0, stream>>>(Qh.get(), K_data, V_data, cells.get(),
-                need_bias ? bias.get() : nullptr, counts.get(), Os, sk1, sk2, sv1, sv2, cap, (int) nq, n_head);
+            const dim3 grid(nb, (unsigned) (K->ne[2]*(ratio/heads)), 1);
+#define QSA_Q_ATTN(GH) k_qsa_q_attn<GH><<<grid, 32*qsa_q_WPB, 0, stream>>>(Qh.get(), K_data, V_data, cells.get(), \
+                need_bias ? bias.get() : nullptr, counts.get(), Os, sk1, sk2, sv1, sv2, cap, (int) nq, n_head, ratio)
+            switch (heads) {
+                case 16: QSA_Q_ATTN(16); break;
+                case 12: QSA_Q_ATTN(12); break;
+                case  8: QSA_Q_ATTN( 8); break;
+                case  6: QSA_Q_ATTN( 6); break;
+                case  4: QSA_Q_ATTN( 4); break;
+                case  2: QSA_Q_ATTN( 2); break;
+                default: QSA_Q_ATTN( 1); break;
+            }
+#undef QSA_Q_ATTN
         }
         CUDA_CHECK(cudaGetLastError());
     }
