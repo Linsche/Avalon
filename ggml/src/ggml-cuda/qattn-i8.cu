@@ -704,16 +704,23 @@ static bool qattn_f16_on(const int cc) {
     return on && GGML_CUDA_CC_IS_RDNA3(cc);
 }
 
+static bool qattn_i8_arch(const int cc);
+
 // the cells from which a list per query replaces the tiles of 16 (ggml_moe_cache.qsa_query_min_kv): 16384 when every
-// device runs k_qattn_f16 (the tiles are still 9 % faster there, the list 6 % at 25k), else the graph builder's limit
+// device runs k_qattn_f16 (the tiles are still 9 % faster there, the list 6 % at 25k), else the graph builder's limit;
+// never when a device has neither k_qattn_f16 nor k_qattn_i8 (RDNA2: the list per query then fell to the tile kernel
+// with 1 query a tile, RX 6800, 42k prompt: 120 t/s against 870 with the tiles)
 int64_t ggml_cuda_qattn_query_min_kv() {
     const ggml_cuda_device_info & info = ggml_cuda_info();
+    bool all_f16 = true;
     for (int i = 0; i < info.device_count; i++) {
-        if (!qattn_f16_on(info.devices[i].cc)) {
-            return 0;
+        const int cc = info.devices[i].cc;
+        if (!qattn_f16_on(cc) && !qattn_i8_arch(cc)) {
+            return INT64_MAX;
         }
+        all_f16 = all_f16 && qattn_f16_on(cc);
     }
-    return info.device_count > 0 ? 16384 : 0;
+    return info.device_count > 0 && all_f16 ? 16384 : 0;
 }
 
 struct qattn_nv_smem {
