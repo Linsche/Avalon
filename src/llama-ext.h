@@ -154,6 +154,10 @@ LLAMA_API bool llama_set_mtp_h_from(struct llama_context * ctx, struct llama_con
 // (> 0: it takes the target's row row_base - 1, row_first is not read)
 LLAMA_API void llama_set_mtp_h_window(struct llama_context * ctx, int64_t row_base);
 
+// a model with a per-token table read from the file (qwen4exp's PLE): the rows of tokens [n_lead, n_tokens) read ahead
+// on a thread, for the next prompt batch while the current one computes; tokens[0, n_lead) are their predecessors only
+LLAMA_API void llama_ple_prefetch(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens, int32_t n_lead);
+
 // Pipeline stages: an MTP draft fed ubatch by ubatch during the target's decode, instead of from a host copy of the
 // nextn rows of the whole batch (n_embd_out floats per token: 10 GiB of pinned RAM at a batch of 262 144 tokens).
 // The target's decode of several ubatches calls cb first with rows == NULL (may this batch be consumed? tokens and pos

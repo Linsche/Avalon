@@ -4368,6 +4368,20 @@ private:
                         }
                     }
 
+                    // the prompt's next batch: its rows of a per-token table in the model file (qwen4exp's PLE) read
+                    // ahead while this batch computes (llama_ple_prefetch; 8 tokens before it as its predecessors)
+                    if (slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                        const int32_t p0   = slot.prompt.n_tokens();
+                        const int32_t lead = std::min<int32_t>(p0, 8);
+                        const int32_t end  = std::min<int32_t>(slot.task->n_tokens(), p0 + n_batch);
+                        std::vector<llama_token> ahead;
+                        ahead.reserve(end - p0 + lead);
+                        for (int32_t i = p0 - lead; i < end; ++i) {
+                            ahead.push_back(input_tokens[i]);
+                        }
+                        llama_ple_prefetch(ctx_tgt, ahead.data(), (int32_t) ahead.size(), lead);
+                    }
+
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
 

@@ -5817,6 +5817,13 @@ bool llama_set_mtp_h_from(llama_context * ctx, llama_context * tgt, const float 
     return ctx->set_mtp_h_from(*tgt, row_first);
 }
 
+void llama_ple_prefetch(llama_context * ctx, const llama_token * tokens, int32_t n_tokens, int32_t n_lead) {
+    const llama_model & model = ctx->get_model();
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_ple_prefetch(model, tokens, n_tokens, n_lead);
+    }
+}
+
 void llama_set_mtp_h_window(llama_context * ctx, int64_t row_base) {
     ctx->set_mtp_h_window(row_base);
 }

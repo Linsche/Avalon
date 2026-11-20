@@ -901,3 +901,7 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+// qwen4exp: the PLE rows of tokens [n_lead, n) read ahead from the model file on a thread (tok[0, n_lead): their
+// predecessors only)
+void llama_qwen4exp_ple_prefetch(const llama_model & model, const llama_token * tok, int64_t n, int64_t n_lead);

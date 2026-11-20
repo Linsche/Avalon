@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 // Small token batches (generation, an MTP verification): the token embedding rows gathered and dequantized by the host
 // into an f32 input instead of a get_rows node of the CPU backend (the table stays in RAM), and the PLE rows read by the
@@ -2224,6 +2227,109 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+}
+
+// the PLE rows of the prompt's next batch read from the file while the current one computes (llama_ple_prefetch):
+// per_layer_token_embd is mmap'ed (27 GB for Qwen3.8-Flash-Next) and the page cache beside the experts is small, so a
+// batch's 16 rows a token were read when its gather ran: 75-270 ms a 4096-token batch on an RX 6800 + NVMe, before
+// the GPU's work (LLAMA_PLE_PREFETCH=0: off). A thread advises the rows, then touches them; the next request replaces
+// a job that has not started.
+namespace {
+struct qwen4exp_ple_prefetcher {
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::vector<int32_t>    job;
+    const ggml_tensor *     ple = nullptr;
+    bool                    have = false;
+    std::thread             th;
+
+    void run() {
+        for (;;) {
+            std::vector<int32_t> rows;
+            const ggml_tensor * t = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [&] { return have; });
+                rows.swap(job);
+                t = ple;
+                have = false;
+            }
+            llama_prefetch_rows(t, rows.data(), rows.size());
+            // the advice only starts the reads: touching each row waits for them here, not in the batch's gather
+            const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
+            volatile char sink = 0;
+            for (const int32_t r : rows) {
+                const char * row = (const char *) t->data + (size_t) r * t->nb[1];
+                sink = sink + row[0] + row[row_bytes - 1];
+            }
+            (void) sink;
+        }
+    }
+
+    void submit(const ggml_tensor * t, std::vector<int32_t> && rows) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!th.joinable()) {
+                th = std::thread([this] { run(); });
+                th.detach();
+            }
+            ple  = t;
+            job  = std::move(rows);
+            have = true;
+        }
+        cv.notify_one();
+    }
+};
+}
+
+void llama_qwen4exp_ple_prefetch(const llama_model & model, const llama_token * tok, int64_t n, int64_t n_lead) {
+    static const bool on = !getenv("LLAMA_PLE_PREFETCH") || atoi(getenv("LLAMA_PLE_PREFETCH")) != 0;
+    const ggml_tensor * ple = model.per_layer_tok_embd;
+    const auto & hparams = model.hparams;
+    if (!on || !ple || !model.can_prefetch.count(ple) || !ple->data || !ple->buffer || !ggml_backend_buffer_is_host(ple->buffer) ||
+            hparams.ple_ngram_size < 2 || n <= n_lead) {
+        return;
+    }
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t n_heads  = hparams.ple_n_heads;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+
+    std::vector<int32_t> idx;
+    idx.reserve((size_t) ((n - n_lead) * n_heads));
+    std::vector<int64_t> ctx(n_gram);
+    for (int64_t i = n_lead; i < n; ++i) {
+        if (tok[i] < 0) {
+            break;   // an image or the end of a text chunk: the rest is not text
+        }
+        // as set_input: a missing predecessor or an EOS before the token reads as EOS
+        ctx[0] = tok[i];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const llama_token t = cut || i - s < 0 ? LLAMA_TOKEN_NULL : tok[i - s];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        for (int64_t g2 = 2; g2 <= n_gram; ++g2) {
+            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+            for (int64_t j = 1; j < g2; ++j) {
+                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+            }
+            const int64_t base = (g2 - 2) * per_gram;
+            for (int64_t g = 0; g < per_gram; ++g) {
+                const int64_t h_i = base + g;
+                const int64_t r = (int64_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+                if (r >= 0 && r < ple->ne[1]) {
+                    idx.push_back((int32_t) r);
+                }
+            }
+        }
+    }
+    if (idx.empty()) {
+        return;
+    }
+    static qwen4exp_ple_prefetcher pf;
+    pf.submit(ple, std::move(idx));
 }
 
 void llm_graph_input_qwen4exp_ple::host_task(void * user) {
