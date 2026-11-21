@@ -1930,6 +1930,49 @@ static void moe_cache_prepare_queues(void * opaque, const struct ggml_cgraph * g
     }
 }
 
+// SPLIT, HIP: a moved expert's copies made by a kernel, from mapped host memory, instead of by an SDMA engine. ROCclr
+// shares an engine's ring between streams once both of the card's engines are taken; a copy in that ring that waits for
+// the running graph holds the fill behind it while the graph waits in k_moe_split_wait for the fill (RX 6800, MTP draft:
+// a 3-token pass right after a prompt hung about every 70 requests, GPU busy, the moved flag one publication behind).
+// Used by the fill thread's rescue (moe_split_rescue_us) and, with GGML_CUDA_MOE_SPLIT_FILL_KERNEL=1, for every moved fill.
+struct moe_fill_piece {
+    const uint4 * src;
+    uint4 * dst;
+    int64_t n;   // 16-byte words
+};
+struct moe_fill_pieces {
+    moe_fill_piece p[2 * 3];
+    int n;
+};
+static __global__ void k_moe_fill_copy(const moe_fill_pieces pieces) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int k = 0; k < pieces.n; k++) {
+        const moe_fill_piece & q = pieces.p[k];
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < q.n; i += stride) {
+            q.dst[i] = q.src[i];
+        }
+    }
+}
+
+// GGML_CUDA_MOE_SPLIT_FILL_KERNEL=1: every moved expert's fill by the kernel (RX 6800: generation -3 %, its blocks take
+// the graph's compute units; SDMA overlaps for free)
+static bool moe_split_fill_kernel() {
+    static const bool on = getenv("GGML_CUDA_MOE_SPLIT_FILL_KERNEL") && atoi(getenv("GGML_CUDA_MOE_SPLIT_FILL_KERNEL")) != 0;
+    return on;
+}
+
+// HIP: a moved expert's fill still not done after this many milliseconds is copied again by the kernel on a stream of its
+// own, and the layer's flag raised (the SDMA copy, stuck behind the graph, lands later with the same bytes). A fill takes
+// tens of microseconds. GGML_CUDA_MOE_SPLIT_RESCUE_MS=0: off
+static int64_t moe_split_rescue_us() {
+#if defined(GGML_USE_HIP)
+    static const int64_t us = 1000 * (int64_t) (getenv("GGML_CUDA_MOE_SPLIT_RESCUE_MS") ? atoi(getenv("GGML_CUDA_MOE_SPLIT_RESCUE_MS")) : 50);
+    return us;
+#else
+    return 0;
+#endif
+}
+
 static bool moe_arena_load(const moe_cache_device & d, moe_expert_arena & a, int s, const moe_cache_job & j,
                            const moe_cache_pool & p);
 
@@ -1977,10 +2020,47 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             }
         }
     };
+    // SPLIT: a moved expert's copies by k_moe_fill_copy on strm when every source is mapped (false: not possible)
+    const auto kernel_copy = [&](const moe_cache_job & j, const moe_cache_pool * p, char * dst, const char * const * parts,
+                                 cudaStream_t strm) {
+        moe_fill_pieces pieces = {};
+        bool fits = dst != nullptr && p != nullptr;
+        const auto add = [&](const void * src, char * to, size_t bytes) {
+            void * src_dev = nullptr;
+            const bool mapped = parts || pinned(src, bytes);
+            if (!fits || pieces.n >= 2 * MOE_ROLES || bytes % 16 != 0 || (uintptr_t) src % 16 != 0 ||
+                    (uintptr_t) to % 16 != 0 || !mapped || cudaHostGetDevicePointer(&src_dev, (void *) src, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                fits = false;
+                return;
+            }
+            pieces.p[pieces.n++] = {(const uint4 *) src_dev, (uint4 *) to, (int64_t) (bytes / 16)};
+        };
+        if (fits && j.whole) {
+            add(parts ? (const void *) parts[0] : j.source[0], dst, j.bytes);
+        } else if (fits) {
+            for (int r = 0; r < MOE_ROLES; r++) {
+                const size_t bytes = j.role_bytes[r] + (j.pad_follows[r] ? p->role_pad[r] : 0);
+                const void * src = parts ? (const void *) parts[r] : j.source[r];
+                add(src, dst + p->role_offset[r], bytes);
+                if (p->role_pad[r] && !j.pad_follows[r]) {
+                    add(src, dst + p->role_offset[r] + p->role_bytes[r], p->role_pad[r]);
+                }
+            }
+        }
+        if (!fits) {
+            return false;
+        }
+        k_moe_fill_copy<<<64, 256, 0, strm>>>(pieces);
+        return cudaGetLastError() == cudaSuccess;
+    };
     // the job's three copies, each from the weights, from the staging buffer or from the expert's arena slot (parts)
     const auto copy_job = [&](const moe_cache_job & j, const moe_cache_pool * p, char * dst, const char * buf,
                               const char * const * parts) {
         cudaError_t err = cudaSuccess;
+        if (j.split_flag && moe_split_fill_kernel() && kernel_copy(j, p, dst, parts, stream)) {
+            return cudaSuccess;
+        }
         if (j.whole) {   // a packed layer: the expert's up, gate, down and pads in one copy
             const void * src = parts ? (const void *) parts[0] : pinned(j.source[0], j.bytes) ? j.source[0] : (const void *) buf;
             err = cudaMemcpyAsync(dst, src, j.bytes, cudaMemcpyHostToDevice, stream);
@@ -2174,6 +2254,92 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
     moe_cache_job job;
     moe_cache_pool * pool = nullptr;
     char * destination = nullptr;
+    // SPLIT, HIP: the fill in flight has waited too long (moe_split_rescue_us). The moved experts' fills, the one in
+    // flight and those queued behind it, copied by the kernel on a stream of its own; their layers' flags raised. The
+    // queued ones are done (out of the queue), the one in flight completes when its copy lands (its flag not raised twice)
+    bool job_rescued = false;
+    cudaStream_t rescue_stream = nullptr;
+    const auto split_rescue = [&](const moe_cache_job & cur, moe_cache_pool * cur_pool, char * cur_dst,
+                                  const char * const * cur_parts) -> int {
+        std::vector<moe_cache_job> queued;
+        {
+            std::lock_guard<std::mutex> lock(session->mu);
+            for (auto it = device->queue.begin(); it != device->queue.end();) {
+                if (it->split_flag) {
+                    queued.push_back(*it);
+                    device->queued_bytes = it->bytes <= device->queued_bytes ? device->queued_bytes - it->bytes : 0;
+                    it = device->queue.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        const bool do_cur = cur.split_flag && !job_rescued;
+        if (!do_cur && queued.empty()) {
+            return 0;
+        }
+        if (!rescue_stream && cudaStreamCreateWithFlags(&rescue_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            rescue_stream = nullptr;
+        }
+        bool cur_ok = false;
+        std::vector<cudaError_t> q_err(queued.size(), cudaErrorInvalidValue);
+        std::vector<moe_cache_pool *> q_pool(queued.size(), nullptr);
+        if (rescue_stream) {
+            cur_ok = do_cur && kernel_copy(cur, cur_pool, cur_dst, cur_parts, rescue_stream);
+            for (size_t i = 0; i < queued.size(); i++) {
+                const moe_cache_job & q = queued[i];
+                char * dst = destination_of(q, q_pool[i]);
+                const char * const * parts = q.arena && q.arena_hold >= 0 ? q.arena->slots[q.arena_hold].part : nullptr;
+                if (kernel_copy(q, q_pool[i], dst, parts, rescue_stream)) {
+                    q_err[i] = cudaSuccess;
+                }
+            }
+            cudaError_t e;
+            while ((e = cudaStreamQuery(rescue_stream)) == cudaErrorNotReady) {
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            }
+            if (e != cudaSuccess) {
+                (void) cudaGetLastError();
+                cur_ok = false;
+                std::fill(q_err.begin(), q_err.end(), e);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(session->mu);
+            if (cur_ok) {
+                moe_cache_split_done_locked(cur);
+                job_rescued = true;
+            }
+            for (size_t i = 0; i < queued.size(); i++) {
+                const moe_cache_job & q = queued[i];
+                if (q.arena && q.arena_hold >= 0) {
+                    q.arena->release(q.arena_hold);
+                }
+                moe_cache_pool * qp = q_pool[i];
+                if (qp && q.slot >= 0 && q.slot < qp->n_slots) {
+                    moe_cache_slot & slot = qp->slots[q.slot];
+                    if (slot.state == moe_cache_slot_state::copying && slot.generation == q.generation && slot.key == q.key) {
+                        if (q_err[i] == cudaSuccess) {
+                            slot.state = moe_cache_slot_state::valid;
+                            moe_cache_lru_push_back(*qp, q.slot);
+                            device->demand_count.erase(q.key);
+                            device->fills++;
+                        } else {
+                            moe_cache_slot_reset(*qp, q.slot, true);
+                            device->fill_failures++;
+                        }
+                    }
+                }
+                // a failed copy raises the flag too: the GPU computes garbage rows for a layer rather than wait forever
+                moe_cache_split_done_locked(q);
+            }
+            session->idle_cv.notify_all();
+        }
+        return (cur_ok ? 1 : 0) + (int) queued.size();
+    };
 
     for (;;) {
         if (have_next) {
@@ -2272,10 +2438,26 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     // stream lost its own at every fill and waited ~1.2 ms behind a copy of the main
                     // stream (itself waiting on a kernel) for a fill of ~60 us. Polled, it keeps its
                     // engine; a fill lasts tens of microseconds, this thread has nothing else to do.
+                    const int64_t rescue_us = moe_split_rescue_us();
+                    const int64_t t_poll = rescue_us > 0 ? ggml_time_us() : 0;
+                    int64_t t_rescue = 0;
+                    int rescued = 0;
                     while ((error = cudaStreamQuery(stream)) == cudaErrorNotReady) {
+                        // past the limit, again every 2 ms: the moved experts of a later plan queue behind this fill too
+                        if (rescue_us > 0) {
+                            const int64_t now = ggml_time_us();
+                            if (now - t_poll > rescue_us && now - t_rescue > 2000) {
+                                t_rescue = now;
+                                rescued += split_rescue(job, pool, destination, parts);
+                            }
+                        }
 #if defined(__x86_64__)
                         __builtin_ia32_pause();
 #endif
+                    }
+                    if (rescued > 0) {
+                        GGML_LOG_WARN("[moe-cache] CUDA%d SPLIT: a fill waited %.0f ms (SDMA queued behind the graph), %d moved experts copied by kernel meanwhile\n",
+                                      device->physical, (ggml_time_us() - t_poll) / 1000.0, rescued);
                     }
                 }
                 const int64_t t2 = ggml_time_us();
@@ -2342,7 +2524,10 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     }
                 }
             }
-            moe_cache_split_done_locked(job);
+            if (!job_rescued) {
+                moe_cache_split_done_locked(job);
+            }
+            job_rescued = false;
             moe_cache_rewarm_feed_locked(*session, *device);
             if (error == cudaSuccess && !session->stopping && !device->dead.load() && !device->queue.empty()) {
                 take_locked(job, pool, destination);
@@ -8804,7 +8989,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
 
 // a block per row: the rows the CPU computed (down id -1) are copied in once they are ready
 // SPLIT, kernel copy: moved experts per layer at most (a list of 1 + 3 x this many words)
-#define MOE_SPLIT_FETCH_MAX 16
+#define MOE_SPLIT_FETCH_MAX 64
 
 // SPLIT: the moved expert arrived (or none was moved): its plan to the device, and the kernel copy's list
 static __global__ void k_moe_split_wait(const uint32_t * d_expect, const volatile uint32_t * flag,
@@ -9237,6 +9422,10 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
 static void moe_hosted_unpin_locked(moe_hosted_state & st) {
     for (const moe_cache_job & job : st.gpu_fills) {
         moe_cache_device & device = *st.device;
+        if (job.arena && job.arena_hold >= 0) {   // copied from its arena slot, held since its admission
+            job.arena->release(job.arena_hold);
+            job.arena->hits++;
+        }
         if (job.pool < 0 || job.pool >= (int) device.pools.size() || !device.pools[job.pool]) {
             continue;
         }
@@ -10110,23 +10299,66 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
                 pool->slots[x.slot].readers++;
                 st->pins.push_back({pool, x.slot});
                 const uint64_t entry = moe_cache_entry_addr(*pool, x.slot);
-                // kernel copy: a packed entry registered in place (mapped), aligned for 16-byte reads
-                const void * src_dev = nullptr;
-                if (moe_split_copy_by_kernel() && job.whole && n_fetch < MOE_SPLIT_FETCH_MAX && job.bytes % 16 == 0 &&
-                        (uintptr_t) job.source[0] % 16 == 0 && entry % 16 == 0) {
-                    const uintptr_t b = (uintptr_t) job.source[0], e = b + job.bytes;
-                    for (const auto & range : device.pinned) {
-                        if (b >= range.first && e <= range.second) {
-                            src_dev = moe_hosted_device_ptr((void *) job.source[0]);
-                            break;
+                // kernel copy: the copies the fill thread would make (copy_job), packed or not, each from mapped host
+                // memory (the expert's arena slot, or its tensors registered in place) and aligned for 16-byte reads
+                // (RX 6800, unpacked experts in the arena: generation -4 % against the fill thread's SDMA copy)
+                bool by_kernel = false;
+                if (moe_split_copy_by_kernel()) {
+                    const char * const * parts = job.arena && job.arena_hold >= 0 ? job.arena->slots[job.arena_hold].part : nullptr;
+                    const auto host_ok = [&](const void * src, size_t bytes) {
+                        if (parts) {
+                            return true;   // the arena is registered mapped as a whole
+                        }
+                        const uintptr_t sb = (uintptr_t) src, se = sb + bytes;
+                        for (const auto & range : device.pinned) {
+                            if (sb >= range.first && se <= range.second) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    uint64_t list[3 * 2 * MOE_ROLES];
+                    int n_list = 0;
+                    bool fits = true;
+                    const auto add = [&](const void * src, uint64_t dst, size_t bytes) {
+                        if (!fits || bytes == 0) {
+                            return;
+                        }
+                        void * src_dev = nullptr;
+                        if (n_fetch + n_list >= MOE_SPLIT_FETCH_MAX || bytes % 16 != 0 || (uintptr_t) src % 16 != 0 ||
+                                dst % 16 != 0 || !host_ok(src, bytes) || !(src_dev = moe_hosted_device_ptr((void *) src))) {
+                            fits = false;
+                            return;
+                        }
+                        list[3 * n_list + 0] = (uint64_t) (uintptr_t) src_dev;
+                        list[3 * n_list + 1] = dst;
+                        list[3 * n_list + 2] = bytes;
+                        n_list++;
+                    };
+                    if (job.whole) {
+                        add(parts ? (const void *) parts[0] : job.source[0], entry, job.bytes);
+                    } else {
+                        for (int r = 0; r < MOE_ROLES; r++) {
+                            const size_t bytes = job.role_bytes[r] + (job.pad_follows[r] ? pool->role_pad[r] : 0);
+                            const void * src = parts ? (const void *) parts[r] : job.source[r];
+                            add(src, entry + pool->role_offset[r], bytes);
+                            if (pool->role_pad[r] && !job.pad_follows[r]) {   // the last expert: its own first bytes
+                                add(src, entry + pool->role_offset[r] + pool->role_bytes[r], pool->role_pad[r]);
+                            }
                         }
                     }
+                    if (fits && n_list > 0) {
+                        for (int k = 0; k < n_list; k++) {
+                            layer->h_fetch[1 + 3 * n_fetch] = list[3 * k + 0];
+                            layer->h_fetch[2 + 3 * n_fetch] = list[3 * k + 1];
+                            layer->h_fetch[3 + 3 * n_fetch] = list[3 * k + 2];
+                            n_fetch++;
+                        }
+                        by_kernel = true;
+                    }
                 }
-                if (src_dev) {
-                    layer->h_fetch[1 + 3 * n_fetch] = (uint64_t) (uintptr_t) src_dev;
-                    layer->h_fetch[2 + 3 * n_fetch] = entry;
-                    layer->h_fetch[3 + 3 * n_fetch] = job.bytes;
-                    n_fetch++;
+                if (by_kernel) {
+                    // the arena slot stays held until the GPU is past the copy (moe_hosted_unpin_locked)
                     st->gpu_fills.push_back(job);
                     // out of the fill queue's accounting, as the fill thread does when it takes a job
                     device.queued_bytes = job.bytes <= device.queued_bytes ? device.queued_bytes - job.bytes : 0;
@@ -11156,7 +11388,36 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
     }
     moe_hosted_state * st = sts[0];
     const bool tl_on = !st->tl_host.empty();
+    // DIAGNOSTIC (GGML_CUDA_MOE_HANG_DUMP=s): a wait longer than s seconds logs the mailboxes once
+    static const int hang_dump_s = getenv("GGML_CUDA_MOE_HANG_DUMP") ? atoi(getenv("GGML_CUDA_MOE_HANG_DUMP")) : 0;
+    const int64_t t_wait0 = hang_dump_s > 0 ? ggml_time_us() : 0;
+    bool dumped = false;
     for (;;) {
+        if (hang_dump_s > 0 && !dumped && ggml_time_us() - t_wait0 > (int64_t) hang_dump_s * 1000000) {
+            dumped = true;
+            GGML_LOG_ERROR("[moe-hang] wait %d s on %s (device %d), %d states\n", hang_dump_s, event ? "event" : "stream", device, n_st);
+            for (int k = 0; k < n_st; k++) {
+                moe_hosted_state * s = sts[k];
+                const uint32_t seq  = __atomic_load_n(&s->h_mail->seq, __ATOMIC_ACQUIRE);
+                const uint32_t slot = __atomic_load_n(&s->h_mail->slot, __ATOMIC_RELAXED);
+                const uint32_t ntok = __atomic_load_n(&s->h_mail->n_tokens, __ATOMIC_RELAXED);
+                GGML_LOG_ERROR("[moe-hang] state %d: mail seq %u slot %u n_tokens %u, last_seq %u, serving %d, server_pending %u, layers %zu\n",
+                               k, seq, slot, ntok, s->last_seq, (int) serving[k].owns_lock(), s->server_pending, s->layers.size());
+                std::lock_guard<std::mutex> lock(s->mu);
+                for (size_t l = 0; l < s->layers.size(); l++) {
+                    const moe_hosted_layer * ly = s->layers[l].get();
+                    if (!ly || !ly->h_flags) {
+                        continue;
+                    }
+                    const uint32_t f0  = __atomic_load_n(&ly->h_flags[0], __ATOMIC_ACQUIRE);
+                    const uint32_t f16 = __atomic_load_n(&ly->h_flags[16], __ATOMIC_ACQUIRE);
+                    const uint32_t f24 = __atomic_load_n(&ly->h_flags[24], __ATOMIC_ACQUIRE);
+                    if (l == slot || f0 != f16 || l + 1 == s->layers.size()) {
+                        GGML_LOG_ERROR("[moe-hang]   slot %zu: plan %u rows %u moved %u last_tokens %d\n", l, f0, f16, f24, ly->last_tokens);
+                    }
+                }
+            }
+        }
         const int64_t tq = tl_on ? moe_tl_now_ns() : 0;
         const cudaError_t done = event ? cudaEventQuery(event) : cudaStreamQuery(stream);
         if (tl_on) {
