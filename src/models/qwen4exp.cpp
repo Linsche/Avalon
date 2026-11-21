@@ -2241,7 +2241,7 @@ struct qwen4exp_ple_prefetcher {
     std::vector<int32_t>    job;
     const ggml_tensor *     ple = nullptr;
     bool                    have = false;
-    std::thread             th;
+    bool                    started = false;   // a detached thread is not joinable: this, not th, says it runs
 
     void run() {
         for (;;) {
@@ -2269,9 +2269,9 @@ struct qwen4exp_ple_prefetcher {
     void submit(const ggml_tensor * t, std::vector<int32_t> && rows) {
         {
             std::lock_guard<std::mutex> lock(mu);
-            if (!th.joinable()) {
-                th = std::thread([this] { run(); });
-                th.detach();
+            if (!started) {
+                std::thread([this] { run(); }).detach();
+                started = true;
             }
             ple  = t;
             job  = std::move(rows);
