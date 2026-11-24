@@ -2328,7 +2328,9 @@ void llama_qwen4exp_ple_prefetch(const llama_model & model, const llama_token * 
     if (idx.empty()) {
         return;
     }
-    static qwen4exp_ple_prefetcher pf;
+    // never destroyed: at exit its condition variable's destructor would wait for the thread waiting on it (glibc), the
+    // server would not end after SIGTERM
+    static qwen4exp_ple_prefetcher & pf = *new qwen4exp_ple_prefetcher;
     pf.submit(ple, std::move(idx));
 }
 
