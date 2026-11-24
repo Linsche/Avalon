@@ -2605,6 +2605,12 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_get_path(const ggml_tensor * src
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         return GGML_CUDA_MM_MMQ;
     }
+    // a quantized view with a row stride (qwen4exp's MTP eh_proj halves) of a type cuBLAS cannot convert as such: MMQ,
+    // which reads the stride (RDNA2 sends a prompt batch's dense products to rocBLAS otherwise)
+    if (ggml_is_quantized(src0->type) && !ggml_is_contiguous(src0) && ggml_get_to_fp16_nc_cuda(src0->type) == nullptr &&
+            ggml_cuda_should_use_mmq(src0->type, cc, /*ne11 =*/ 1, /*n_experts =*/ 0)) {
+        return GGML_CUDA_MM_MMQ;
+    }
     return GGML_CUDA_MM_CUBLAS;
 }
 
