@@ -605,6 +605,9 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_SSM_CONV_DIL,
+        GGML_OP_PLE_MIX,
+
         GGML_OP_COUNT,
     };
 
@@ -669,6 +672,14 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_ROW_TAIL = 256, // ...has some of its rows after its own bytes, where its backend writes and reads them: its
+                                        //    buffer type allocates that room too (set by the backend's graph_optimize)
+        GGML_TENSOR_FLAG_ALIAS   = 128, // ...takes the memory of the tensor in its source GGML_SCHED_ALIAS_SRC, which it does not read
+                                       //    as an input (set by the backend's graph_optimize, see ggml-backend-impl.h)
+        GGML_TENSOR_FLAG_HALF    = 512, // ...is written by its backend at half its precision, in the first half of its bytes: its
+                                        //    buffer type allocates that half only (set by the backend's graph_optimize)
+        GGML_TENSOR_FLAG_ELIDED  = 64, // ...is never written by its backend, which computes its readers from its sources
+                                       //    (set by the backend's graph_optimize): its buffer type allocates a stub
     };
 
     enum ggml_tri_type {
@@ -1742,6 +1753,14 @@ extern "C" {
             size_t                nb3,
             size_t                offset);
 
+    // a: [ne0, ne2], contiguous. A view [ne0, ne1, ne2] whose ne1 rows of a slice are the same row of a (nb[1] = 0): what
+    // ggml_repeat_4d(reshape_3d(a, ne0, 1, ne2), ne0, ne1, ne2, 1) holds, without writing it. Not contiguous: for the
+    // ops that read their source by its strides
+    GGML_API struct ggml_tensor * ggml_view_bcast_3d(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int64_t               ne1);
+
     GGML_API struct ggml_tensor * ggml_permute(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2578,6 +2597,38 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // a depthwise causal convolution dilated by `dilation`, in one node:
+    //   out[c, t, s] = sum_k w[k, c] * sx[t + k*dilation, c, s]
+    // sx: [(d_conv - 1)*dilation + n_t, d_inner, n_s] (the tokens on ne[0], the history first), c: [d_conv, d_inner],
+    // both F32; result: [d_inner, n_t, n_s]. The products are added in the order of k, each rounded (no fused
+    // multiply-add): the bits of the same sum written as shifted copies, products and adds
+    GGML_API struct ggml_tensor * ggml_ssm_conv_dil(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * sx,
+            struct ggml_tensor  * c,
+            int                   dilation);
+
+    // the end of a per-layer token embedding's mix (qwen4exp's PLE) in one node, for one sequence:
+    //   gated[e, h, t] = value[e, t] * gate[0, h, t]
+    //   normed         = rms_norm(gated over e, eps) * norm_w[e, h]
+    //   conv[e, h, t]  = sum_k conv_w[k, c] * concat(state[., c], normed[c, .])[t + k*dilation],  c = e + h*n_embd
+    //   result         = hidden + (gated + silu(conv))
+    // hidden: [n_embd, hc, n_t], value: [n_embd, n_t], gate: [1, hc, n_t], norm_w: [n_embd, hc],
+    // state: [(d_conv - 1)*dilation, n_embd*hc] (the history before the batch), conv_w: [d_conv, n_embd*hc], all F32.
+    // Neither gated, normed nor the convolution's window and output are written: 4 tensors of hidden's size less
+    // alive. The operations and their order are those of the separate nodes (products added in the order of k, each
+    // rounded). The result may take hidden's memory.
+    GGML_API struct ggml_tensor * ggml_ple_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * value,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * conv_w,
+            int                   dilation,
+            float                 eps);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2762,10 +2813,11 @@ extern "C" {
 
     // The QSA attention of a few queries (generation) in one op, every size the cache's and the live counts read from meta
     // (ggml_qsa_pool_layout's, on the device): a graph captured once serves every context length. For each query t:
-    //   the indexer's score of every live pool p < meta[1] visible to it (its last position meta[0] + (p+1)*kpool - 1 <=
-    //   tok_pos[t]): sum over the indexer's heads h of idx_scale * relu(idx_q[:, h, t] . idx_k[:, members[kpool-1, p]]);
-    //   its n_top best pools (all of them when there are no more), their members and the tail's cells (tail[:, t], -1 for
-    //   none), the cells visible to it (0 <= cell_pos[c] <= tok_pos[t]); then softmax(q . k * scale) . v over those cells,
+    //   the indexer's score of every live pool p < meta[1] visible to it (its last position/rank
+    //   (meta[0] < 0 ? 0 : meta[0]) + (p+1)*kpool - 1 <= tok_rank[t]): sum over the indexer's heads h of
+    //   idx_scale * relu(idx_q[:, h, t] . idx_k[:, members[kpool-1, p]]); its n_top best pools (all of them when there are
+    //   no more), their members and the tail's cells (tail[:, t], -1 for none), the cells visible to it
+    //   (0 <= cell_pos[c] <= tok_pos[t]); then softmax(q . k * scale) . v over those cells,
     //   head h of q against head h / (n_head / n_head_kv) of k and v.
     //   q            F32 [head_dim, n_head, n_t]
     //   idx_q        F32 [idx_dim, n_idx_head, n_t]
@@ -2773,8 +2825,8 @@ extern "C" {
     //   members      I32 [kpool, n_pool]  (GGML_QSA_SELECT_POOL_MEMBERS)
     //   tail         I32 [n_tail, n_t]
     //   cell_pos     I32 [n_cells]
-    //   tok_pos      I32 [n_t]
-    //   meta         I32 [4]  first position, complete pools (as ggml_qsa_pool_layout's)
+    //   tok_pos      I32 [n_t] (tok_rank == tok_pos) or I32 [n_t, 2] (row 0 = tok_pos, row 1 = tok_rank)
+    //   meta         I32 [4]  first position (or < 0 for order mode), complete pools (as ggml_qsa_pool_layout's)
     //   k, v         [head_dim, n_head_kv, n_cells] (F16, Q8_0, Q4_0)
     // result: F32 [head_dim, n_head, 1, n_t] (flash attention's layout)
     GGML_API struct ggml_tensor * ggml_qsa_decode(
@@ -2812,13 +2864,16 @@ extern "C" {
     // the QSA indexer and selection read, built on the device instead of on the host every graph)
     //
     // cell_pos: I32 [n_kv]  position of each cell, -1 for a cell of no position (empty, or of another sequence)
-    // meta:     I32 [4]     pos_min (the sequence's first position), n_real (complete blocks: positions
-    //                       [pos_min, pos_min + n_real*kpool) have one cell each), pad_rep, pad_member
+    // meta:     I32 [4]     pos_min (the sequence's first position, or < 0 for order mode where cell i sits at rank i
+    //                       independent of cell_pos, e.g. M-RoPE repeated positions or position gaps), n_real (complete
+    //                       blocks: positions [pos_min, pos_min + n_real*kpool) or ranks [0, n_real*kpool) have one cell
+    //                       each), pad_rep, pad_member
     //
-    // block i < n_real holds positions pos_min + i*kpool + k, k < kpool; blocks n_real .. n_pool - 1 are padding
+    // block i < n_real holds positions pos_min + i*kpool + k (or cells i*kpool + k when meta[0] < 0), k < kpool;
+    // blocks n_real .. n_pool - 1 are padding
     // mode POOL_MEMBERS: result I32 [kpool, n_pool], the cell of each member, pad_member for a padded block
     // mode POOL_REP:     result I32 [n_pool], the last member's cell, pad_rep for a padded block
-    // mode POOL_END:     result I32 [n_pool], the last member's position, -1 for a padded block
+    // mode POOL_END:     result I32 [n_pool], the last member's position (or rank when meta[0] < 0), -1 for a padded block
     GGML_API struct ggml_tensor * ggml_qsa_pool_layout(
             struct ggml_context    * ctx,
             struct ggml_tensor     * cell_pos,

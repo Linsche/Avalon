@@ -72,6 +72,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
 
 // EXL3 weights are not part of this tree: every path below that tests for them is dead.
 int64_t ggml_cuda_qattn_query_min_kv();   // qattn-i8.cu
+bool ggml_cuda_qsa_list(int type_k, int type_v, int d_head, int n_head_q, int n_head_kv);   // qattn-i8.cu
 
 static inline bool ggml_type_is_exl3(ggml_type) { return false; }
 
@@ -103,6 +104,9 @@ static inline bool ggml_type_is_exl3(ggml_type) { return false; }
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <dirent.h>
+#endif
 
 #if defined(_WIN32)
 #  define WIN32_LEAN_AND_MEAN
@@ -606,6 +610,7 @@ struct moe_cache_device {
     std::vector<std::shared_ptr<moe_expert_arena>> arenas;
     // GGML_CUDA_MOE_RING_PREFILL: the prompt's expert ring in the zones the scheduler borrowed (moe_cache_ring_zone)
     struct moe_ring_state * ring = nullptr;
+    bool queues_warned = false;   // gfx1030: the runlist queue budget check ran (moe_cache_check_queue_budget)
     // EXPERT SPLIT: the experts' host memory (the pin, the arena) is the session's, taken once by the first card
     // (host_ready once done) and shared by the others (host_shared: they register, read and unmap nothing themselves)
     bool host_ready = false;
@@ -8381,11 +8386,20 @@ static __device__ __forceinline__ void moe_hosted_pause() {
 // sources not read) whose kernel waits for the host's count of written batches and copies the rows into its output. The
 // writer is a task the graph's user registers before the compute (ggml_cuda_host_rows_task); the first wait for the GPU after
 // the launch runs it (moe_host_rows_run), before serving any mailbox.
-#define HOST_ROWS_NODE "ple_host_wait"
-#define HOST_ROWS_CAP  (1u << 20)
-static void * g_rows_h = nullptr;                // mapped host buffer, HOST_ROWS_CAP bytes
+// Batch n's rows go to slot n % HOST_ROWS_SLOTS of the mapped buffer, and its kernel (the n-th, counted on the GPU: a
+// captured graph cannot be given the batch's number) reads that slot. One buffer for all was overwritten when the host ran
+// a batch ahead of the GPU (the next batch's task before this batch's kernel, which then found its count reached and copied
+// the next batch's rows: Avalon#50, KLD 0.15 to 0.6 at 1 to 6 tokens a pass). The task writes into a staging buffer (the
+// pointer the graph's builder got), copied to the batch's slot once the kernel that read the slot before it is done.
+#define HOST_ROWS_NODE  "ple_host_wait"
+#define HOST_ROWS_SLOTS 16u
+#define HOST_ROWS_SLOT  (128u << 10)           // a slot: up to 12 tokens of qwen4exp's 10 KiB of PLE rows
+#define HOST_ROWS_CAP   (HOST_ROWS_SLOTS * HOST_ROWS_SLOT)
+static void * g_rows_h = nullptr;                // mapped host buffer, HOST_ROWS_SLOTS slots
 static void * g_rows_m = nullptr;                // its device address
-static volatile uint32_t * g_rows_flag_h = nullptr;   // batches written by the host (mapped)
+static std::vector<char> g_rows_stage;           // the task's rows (the builder's pointer), HOST_ROWS_SLOT bytes
+static size_t g_rows_bytes = 0;                  // the most a builder asked for (copied to the slot)
+static volatile uint32_t * g_rows_flag_h = nullptr;   // [0] batches written by the host, [16] batches read by the GPU (mapped)
 static uint32_t * g_rows_flag_m = nullptr;
 static uint32_t * g_rows_ticket = nullptr;       // batches read by the GPU: in the memory of the GPU that runs the node
 static int g_rows_ticket_device = -1;            // that GPU (allocated at the node's first launch)
@@ -8403,12 +8417,12 @@ void * ggml_cuda_host_rows_buffer(size_t bytes) {
     constexpr bool on_default = false;
 #endif
     static const bool on = getenv("GGML_CUDA_HOST_ROWS") ? atoi(getenv("GGML_CUDA_HOST_ROWS")) != 0 : on_default;
-    if (!on || bytes > HOST_ROWS_CAP) {
+    if (!on || bytes > HOST_ROWS_SLOT) {
         return nullptr;
     }
     if (!g_rows_h) {
         void * flag = nullptr;
-        if (!moe_hosted_host_alloc(&g_rows_h, HOST_ROWS_CAP) || !moe_hosted_host_alloc(&flag, 64)) {
+        if (!moe_hosted_host_alloc(&g_rows_h, HOST_ROWS_CAP) || !moe_hosted_host_alloc(&flag, 128)) {
             (void) cudaGetLastError();
             g_rows_h = nullptr;
             return nullptr;
@@ -8420,8 +8434,10 @@ void * ggml_cuda_host_rows_buffer(size_t bytes) {
             g_rows_h = nullptr;
             return nullptr;
         }
+        g_rows_stage.resize(HOST_ROWS_SLOT);
     }
-    return g_rows_h;
+    g_rows_bytes = std::max(g_rows_bytes, bytes);
+    return g_rows_stage.data();
 }
 
 void ggml_cuda_host_rows_task(void (*fn)(void *), void * user) {
@@ -8436,6 +8452,13 @@ static void moe_host_rows_run() {
         return;
     }
     fn(g_rows_user);
+    // the batch's slot, once the kernel of the batch HOST_ROWS_SLOTS before it has read it (the host is at most a batch or
+    // two ahead: never waited for in practice)
+    const uint32_t seq = g_rows_count + 1;
+    while ((int32_t) (g_rows_flag_h[16] - (seq - HOST_ROWS_SLOTS)) < 0) {
+        std::this_thread::yield();
+    }
+    memcpy((char *) g_rows_h + (size_t) (seq % HOST_ROWS_SLOTS) * HOST_ROWS_SLOT, g_rows_stage.data(), g_rows_bytes);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #if defined(__x86_64__)
     __builtin_ia32_sfence();
@@ -8443,24 +8466,27 @@ static void moe_host_rows_run() {
     *g_rows_flag_h = ++g_rows_count;
 }
 
-// one block: the count waited for, the rows copied (volatile: the mapped memory changes between replays), the ticket moved
-static __global__ void k_host_rows_wait(const volatile uint32_t * flag, uint32_t * ticket, const volatile uint64_t * src,
-                                        uint64_t * dst, int n) {
+// one block: the count waited for, the batch's slot copied (volatile: the mapped memory changes between replays), the
+// ticket moved and the slot given back (flag[16])
+static __global__ void k_host_rows_wait(volatile uint32_t * flag, uint32_t * ticket, const char * slots, uint64_t * dst, int n) {
     __shared__ uint32_t want;
     if (threadIdx.x == 0) {
         want = ticket[0] + 1;
-        while ((int32_t) (*flag - want) < 0) {
+        while ((int32_t) (flag[0] - want) < 0) {
             moe_hosted_pause();
         }
         __threadfence_system();
     }
     __syncthreads();
+    const volatile uint64_t * src = (const volatile uint64_t *) (slots + (size_t) (want % HOST_ROWS_SLOTS) * HOST_ROWS_SLOT);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         dst[i] = src[i];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         ticket[0] = want;
+        __threadfence_system();
+        flag[16] = want;
     }
 }
 
@@ -8469,7 +8495,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
         return false;
     }
     const size_t bytes = ggml_nbytes(node);
-    GGML_ASSERT(g_rows_h && bytes <= HOST_ROWS_CAP && bytes % sizeof(uint64_t) == 0 && ggml_is_contiguous(node));
+    GGML_ASSERT(g_rows_h && bytes <= g_rows_bytes && bytes % sizeof(uint64_t) == 0 && ggml_is_contiguous(node));
     // launched now rather than recorded into a graph (a first run, the warm-up): the host writes the rows first, the wait
     // for the GPU that would run the task may come after a synchronization inside this graph's evaluation (CUDA: its
     // blocks launched outside a capture are served by the server thread)
@@ -8496,7 +8522,7 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
         moe_host_rows_run();
     }
     (void) cudaGetLastError();
-    k_host_rows_wait<<<1, 1024, 0, ctx.stream()>>>(g_rows_flag_m, g_rows_ticket, (const volatile uint64_t *) g_rows_m,
+    k_host_rows_wait<<<1, 1024, 0, ctx.stream()>>>(g_rows_flag_m, g_rows_ticket, (const char *) g_rows_m,
                                                    (uint64_t *) node->data, (int) (bytes / sizeof(uint64_t)));
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -12218,11 +12244,83 @@ static void moe_ring_unpin(moe_cache_session & session, std::vector<std::pair<mo
     pins.clear();
 }
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+// the process's KFD HW queues: /sys/class/kfd/kfd/proc/<pid>/queues/<i>/type (0: compute, 1: SDMA)
+static void moe_cache_count_kfd_queues(int & compute, int & sdma) {
+    compute = 0;
+    sdma = 0;
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/class/kfd/kfd/proc/%ld/queues", (long) getpid());
+    DIR * dir = opendir(path);
+    if (!dir) {
+        return;
+    }
+    struct dirent * ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char type_path[256];
+        snprintf(type_path, sizeof(type_path), "%s/%s/type", path, ent->d_name);
+        FILE * f = fopen(type_path, "r");
+        if (!f) {
+            continue;
+        }
+        int t = -1;
+        if (fscanf(f, "%d", &t) == 1) {
+            if (t == 0) {
+                compute++;
+            } else if (t == 1) {
+                sdma++;
+            }
+        }
+        fclose(f);
+    }
+    closedir(dir);
+}
+
+// gfx1030: the runlist has 8 compute HQD slots. A queue created after load past the budget
+// oversubscribes the runlist, which stops servicing queues, and a copy hangs (issue 27).
+// A count at the first ring setup: the ring's own queue exists then, and the runlist is fully
+// populated (a load-time count would undercount). A snapshot: queues opened later are not re-checked.
+// Counts this process on gfx1030 only: other processes' queues (and ones a dead process leaked,
+// which linger until reboot) are not seen; the gfx1031/1032/1035 siblings are not covered.
+static void moe_cache_check_queue_budget(moe_cache_device & device) {
+    if (device.queues_warned) {
+        return;
+    }
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        hipDeviceProp_t props = {0};
+        if (hipGetDeviceProperties(&props, i) != hipSuccess || strncmp(props.gcnArchName, "gfx1030", 7) != 0) {
+            continue;
+        }
+        device.queues_warned = true;
+        int compute = 0;
+        int sdma = 0;
+        moe_cache_count_kfd_queues(compute, sdma);
+        if (compute >= 8) {
+            GGML_LOG_WARN("[moe-cache] CUDA%d: gfx1030 at the runlist budget: %d compute HW queues (plus %d SDMA). A queue "
+                    "created after load past the budget oversubscribes the runlist and can hang a copy (issue 27). "
+                    "Relaunch with GPU_MAX_HW_QUEUES=2\n",
+                    device.physical, compute, sdma);
+        }
+        return;
+    }
+}
+#endif
+
 static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size_t bytes) {
     moe_cache_session * session = (moe_cache_session *) opaque;
     moe_cache_device * device = session ? moe_cache_device_for_backend(*session, backend) : nullptr;
     if (!device) {
         return;
+    }
+    if (!base && !device->ring) {
+        return;   // clearing a ring that was never set up: nothing to do (and no stream/HW queue to create)
     }
     ggml_cuda_set_device(device->logical);
     if (!device->ring) {
@@ -12235,6 +12333,9 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
             CUDA_CHECK(cudaEventCreateWithFlags(&r.done[k], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&r.copied[k], cudaEventDisableTiming));
         }
+#if defined(GGML_USE_HIP) && defined(__linux__)
+        moe_cache_check_queue_budget(*device);
+#endif
     }
     moe_ring_state & r = *device->ring;
     if (!base) {
@@ -13579,6 +13680,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.hosted_cost = moe_hosted_cost;
     ggml_moe_cache.qsa_tiles = ggml_cuda_fattn_tile_mask_supported;
     ggml_moe_cache.qsa_query_min_kv = ggml_cuda_qattn_query_min_kv;
+    ggml_moe_cache.qsa_list = ggml_cuda_qsa_list;
     ggml_moe_cache.ring_usable = moe_cache_ring_usable;
     ggml_moe_cache.plan = nullptr;   // nodes are served by the hosted MoE only (moe_cache_begin)
     ggml_moe_cache.dispatch = nullptr;   // nodes are served by the hosted MoE only (moe_cache_begin)

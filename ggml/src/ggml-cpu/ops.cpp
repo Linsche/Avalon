@@ -10198,6 +10198,157 @@ void ggml_compute_forward_ssm_conv(
     }
 }
 
+// ggml_compute_forward_ssm_conv_dil
+
+// out[c, t, s] = sum_k w[k, c] * x[t + k*dilation, c, s], the products added in the order of k, each rounded
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+void ggml_compute_forward_ssm_conv_dil(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const ggml_tensor * src0 = dst->src[0]; // {(d_conv - 1)*dilation + n_t, d_inner, n_s}
+    const ggml_tensor * src1 = dst->src[1]; // {d_conv, d_inner}
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t nc  = src1->ne[0];
+    const int64_t nr  = src0->ne[1];
+    const int64_t n_t =  dst->ne[1];
+    const int64_t n_s =  dst->ne[2];
+    const int64_t dil = ggml_get_op_params_i32(dst, 0);
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT( dst->ne[0] == nr);
+    GGML_ASSERT(src0->nb[0] == sizeof(float));
+    GGML_ASSERT(src1->nb[0] == sizeof(float));
+    GGML_ASSERT( dst->nb[0] == sizeof(float));
+
+    // tokens per thread: each writes whole rows of the output
+    const int64_t dt  = (n_t + nth - 1)/nth;
+    const int64_t it0 = dt*ith;
+    const int64_t it1 = MIN(it0 + dt, n_t);
+
+    for (int64_t i3 = 0; i3 < n_s; ++i3) {
+        for (int64_t i2 = it0; i2 < it1; ++i2) {
+            float * y = (float *) ((char *) dst->data + i2*dst->nb[1] + i3*dst->nb[2]);
+            for (int64_t i1 = 0; i1 < nr; ++i1) {
+                const float * x = (const float *) ((const char *) src0->data + i2*src0->nb[0] + i1*src0->nb[1] + i3*src0->nb[2]);
+                const float * w = (const float *) ((const char *) src1->data + i1*src1->nb[1]);
+                float sumf = x[0]*w[0];
+                for (int64_t k = 1; k < nc; ++k) {
+                    const float p = x[k*dil]*w[k];
+                    sumf = sumf + p;
+                }
+                y[i1] = sumf;
+            }
+        }
+    }
+}
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
+// ggml_compute_forward_ple_mix
+
+// ggml.h: result = hidden + (value*gate + silu(conv(concat(state, rms_norm(value*gate)*norm_w)))), the operations of the
+// separate nodes in their order (ggml_compute_forward_rms_norm_f32, mul, ssm_conv_dil, silu, add); dst may be hidden
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+void ggml_compute_forward_ple_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const ggml_tensor * hidden = dst->src[0]; // {n_embd, hc, n_t}
+    const ggml_tensor * value  = dst->src[1]; // {n_embd, n_t}
+    const ggml_tensor * gate   = dst->src[2]; // {1, hc, n_t}
+    const ggml_tensor * norm_w = dst->src[3]; // {n_embd, hc}
+    const ggml_tensor * state  = dst->src[4]; // {(d_conv - 1)*dilation, n_embd*hc}
+    const ggml_tensor * conv_w = dst->src[5]; // {d_conv, n_embd*hc}
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t n_embd = dst->ne[0];
+    const int64_t hc     = dst->ne[1];
+    const int64_t n_t    = dst->ne[2];
+    const int64_t nc     = conv_w->ne[0];
+    const int64_t dil    = ggml_get_op_params_i32(dst, 0);
+    const float   eps    = ggml_get_op_params_f32(dst, 1);
+    const int64_t hist   = (nc - 1)*dil;
+
+    GGML_ASSERT(nc <= 16);
+
+    const float * hd = (const float *) hidden->data;
+    const float * vd = (const float *) value->data;
+    const float * gd = (const float *) gate->data;
+    const float * nw = (const float *) norm_w->data;
+    const float * sd = (const float *) state->data;
+    const float * cw = (const float *) conv_w->data;
+    float *       yd = (float *) dst->data;
+
+    // tokens per thread: each writes whole rows of the output
+    const int64_t dt  = (n_t + nth - 1)/nth;
+    const int64_t it0 = dt*ith;
+    const int64_t it1 = MIN(it0 + dt, n_t);
+
+    // the norm's scale of a token's stream, as ggml_compute_forward_rms_norm_f32
+    const auto scale_of = [&](int64_t h, int64_t t) {
+        const float g = gd[t*hc + h];
+        ggml_float sum = 0.0;
+        for (int64_t e = 0; e < n_embd; e++) {
+            const float x = vd[t*n_embd + e]*g;
+            sum += (ggml_float) (x*x);
+        }
+        const float mean = sum/n_embd;
+        return 1.0f/sqrtf(mean + eps);
+    };
+
+    std::vector<float> scales(nc);
+    for (int64_t t = it0; t < it1; t++) {
+        for (int64_t h = 0; h < hc; h++) {
+            for (int64_t k = 0; k < nc; k++) {
+                const int64_t tt = t + k*dil - hist;
+                scales[k] = tt >= 0 ? scale_of(h, tt) : 0.0f;
+            }
+            for (int64_t e = 0; e < n_embd; e++) {
+                const int64_t c = e + h*n_embd;
+                const float * w = cw + c*nc;
+                float sumf = 0.0f;
+                for (int64_t k = 0; k < nc; k++) {
+                    const int64_t tt = t + k*dil - hist;
+                    float x;
+                    if (tt < 0) {
+                        x = sd[c*hist + (hist + tt)];
+                    } else {
+                        const float gated = vd[tt*n_embd + e]*gd[tt*hc + h];
+                        x = gated*scales[k];
+                        x = x*nw[c];
+                    }
+                    const float p = x*w[k];
+                    sumf = k == 0 ? p : sumf + p;
+                }
+                const float y     = sumf/(1.0f + expf(-sumf));
+                const float gated = vd[t*n_embd + e]*gd[t*hc + h];
+                const float tmp   = gated + y;
+                yd[(t*hc + h)*n_embd + e] = hd[(t*hc + h)*n_embd + e] + tmp;
+            }
+        }
+    }
+}
+#if !defined(__clang__) && defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
 // ggml_compute_forward_ssm_scan
 
 static void ggml_compute_forward_ssm_scan_f32(
@@ -12687,18 +12838,26 @@ static void ggml_compute_forward_qsa_pool_layout(ggml_tensor * dst) {
     const int64_t n_kv   = dst->src[2]->ne[0];
     const int64_t n_pool = mode == GGML_QSA_SELECT_POOL_MEMBERS ? dst->ne[1] : dst->ne[0];
     const int32_t pos_min = meta[0], n_real = meta[1], pad_rep = meta[2], pad_member = meta[3];
+    const bool by_order = pos_min < 0;
     int32_t * out = (int32_t *) dst->data;
     if (mode == GGML_QSA_SELECT_POOL_END) {
+        const int32_t base = by_order ? 0 : pos_min;
         for (int64_t i = 0; i < n_pool; i++) {
-            out[i] = i < n_real ? pos_min + (int32_t) i*kpool + kpool - 1 : -1;
+            out[i] = i < n_real ? base + (int32_t) i*kpool + kpool - 1 : -1;
         }
         return;
     }
     const bool members = mode == GGML_QSA_SELECT_POOL_MEMBERS;
     const int64_t n_out  = members ? n_pool*kpool : n_pool;
-    const int64_t n_live = members ? (int64_t) n_real*kpool : n_real;
+    const int64_t n_live = std::min<int64_t>(n_out, std::max<int64_t>(0, members ? (int64_t) n_real*kpool : n_real));
     for (int64_t i = n_live; i < n_out; i++) {
         out[i] = members ? pad_member : pad_rep;
+    }
+    if (by_order) {
+        for (int64_t i = 0; i < n_live; i++) {
+            out[i] = members ? (int32_t) i : (int32_t) (i*kpool + kpool - 1);
+        }
+        return;
     }
     for (int64_t c = 0; c < n_kv; c++) {
         const int64_t d = (int64_t) cell_pos[c] - pos_min;
@@ -12822,9 +12981,13 @@ void ggml_compute_forward_qsa_decode(const ggml_compute_params * params, ggml_te
     const int64_t gqa = n_head / n_head_kv;
     const int32_t * mem = (const int32_t *) members->data;
     const int32_t * cp  = (const int32_t *) cell_pos->data;
+    const int32_t * tp_data = (const int32_t *) tok_pos->data;
+    const int32_t * tr_data = tok_pos->ne[1] >= 2
+        ? (const int32_t *) ((const char *) tok_pos->data + tok_pos->nb[1])
+        : tp_data;
     const int32_t * mt  = (const int32_t *) meta->data;
-    const int32_t pos_min = mt[0];
-    const int64_t n_real  = std::min<int64_t>(n_pool, std::max(mt[1], 0));
+    const int32_t pool_base = mt[0] < 0 ? 0 : mt[0];
+    const int64_t n_real    = std::min<int64_t>(n_pool, std::max(mt[1], 0));
 
     ggml_to_float_t const idx_to_f = ggml_get_type_traits(idx_k->type)->to_float;
     ggml_to_float_t const k_to_f   = ggml_get_type_traits(k->type)->to_float;
@@ -12834,10 +12997,11 @@ void ggml_compute_forward_qsa_decode(const ggml_compute_params * params, ggml_te
     std::vector<float> s, acc;
 
     for (int64_t t = 0; t < n_t; ++t) {
-        const int32_t tp = ((const int32_t *) tok_pos->data)[t];
+        const int32_t tp = tp_data[t];
+        const int32_t tr = tr_data[t];
         pools.clear();
         for (int64_t p = 0; p < n_real; ++p) {
-            if (pos_min + (p + 1)*kpool - 1 > tp) {
+            if (pool_base + (p + 1)*kpool - 1 > tr) {
                 continue;
             }
             const int32_t rep = mem[p*kpool + kpool - 1];

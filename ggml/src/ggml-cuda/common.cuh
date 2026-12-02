@@ -1331,6 +1331,9 @@ struct ggml_cuda_graph {
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
+        for (auto & m : rescue_mem) {
+            CUDA_CHECK(cudaFree(m.first));
+        }
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
@@ -1348,6 +1351,9 @@ struct ggml_cuda_graph {
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };
     std::vector<node_properties> node_props;
+    // the device memory of the nodes computed outside the compute buffer while this graph was captured
+    // (ggml_cuda_elided_rescue): its replays write and read it, it lives with the graph and serves its next captures
+    std::vector<std::pair<void *, size_t>> rescue_mem;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -1509,6 +1515,22 @@ struct ggml_cuda_stream_context {
 
 #define GGML_CUDA_MMQ_SCRATCH_KEY 12
 
+// the bytes of a tensor's own memory: the first half of them for one reserved so (GGML_TENSOR_FLAG_HALF)
+// (the normalized streams of a hyper-connection read, RMS_NORM and the MUL in its place: the norm's scale of each
+// (token, stream) before them, as ggml_cuda_hc_down16 lays them out)
+static inline size_t ggml_cuda_half_bytes(const ggml_tensor * t) {
+    const size_t scales = t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_MUL ? GGML_PAD((size_t) t->ne[1]*t->ne[2]*sizeof(float), 64) : 0;
+    return GGML_PAD(scales + ggml_nbytes(t) / 2, 256);
+}
+static inline size_t ggml_cuda_nbytes_own(const ggml_tensor * t) {
+    const ggml_tensor * r = t->view_src ? t->view_src : t;
+    if (!(r->flags & GGML_TENSOR_FLAG_HALF)) {
+        return ggml_nbytes(t);
+    }
+    const size_t own = ggml_cuda_half_bytes(r);
+    return t->view_offs >= own ? 0 : std::min(ggml_nbytes(t), own - t->view_offs);
+}
+
 // capacity of the q8_1 reuse buffer (ggml_cuda_q8_1_reuse): larger activations are quantized elsewhere
 #define GGML_CUDA_Q8_1_REUSE_BYTES (1u << 20)
 
@@ -1631,6 +1653,16 @@ struct ggml_backend_cuda_context {
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer
     // (ggml_cuda_gathered_rows_of); reset at the start of every graph
     std::unordered_set<const ggml_tensor *> gdn_gathers;
+    // the l2 norm of q and k (its SCALE node, GGML_TENSOR_FLAG_ELIDED) that a prompt batch's convolution wrote in the
+    // q and k channels of its own output (the tensor): the gated delta net reads them there
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> conv_qk_inplace;
+    // GGML_TENSOR_FLAG_ELIDED nodes that had to be computed after all (their fusion refused at run time): device memory
+    // of their own until the end of the graph, the data pointers (theirs and their views') to put back
+    struct elided_rescue { void * mem; std::vector<std::pair<ggml_tensor *, void *>> saved; bool pooled = false; };
+    std::vector<elided_rescue> elided_rescues;
+    // the captured graph's own rescue memory (ggml_cuda_graph::rescue_mem) while it is captured, the next of it to use
+    std::vector<std::pair<void *, size_t>> * rescue_pool = nullptr;
+    size_t rescue_pool_next = 0;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
 
@@ -1828,6 +1860,10 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;
     const void * gate_bias = nullptr;
+    // the biases' column stride in floats: 0 for one row added to every column (a bias), the row of each column for an ADD
+    // of the result's shape (a residual: one row a token)
+    uint32_t     x_bias_stride_col    = 0;
+    uint32_t     gate_bias_stride_col = 0;
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
     ggml_glu_op glu_op;
