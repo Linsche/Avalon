@@ -11811,7 +11811,7 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
 static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_device & device,
                                               const ggml_tensor * gate_w, const ggml_tensor * up_w,
                                               const ggml_tensor * down_w, int n_used, int & slot) {
-    std::lock_guard<std::mutex> lock(st.mu);
+    std::unique_lock<std::mutex> lock(st.mu);
     const auto found = st.slot_of.find(gate_w->data);
     if (found != st.slot_of.end()) {
         slot = found->second;
@@ -11871,6 +11871,11 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
     layer->h_plan2 = st.h_plan2;
     layer->d_plan = st.d_plan;
     layer->d_plan2 = st.d_plan2;
+    // the layer's own buffers without the state's lock: a pinned allocation, cudaMemcpy and cudaMemset wait for the
+    // GPU, whose previous hosted block may wait for the host thread's rows, and that thread takes the lock
+    // (moe_hosted_serve_one): a deadlock at a layer's first pass (Qwen4-35B-A3B UD-Q5_K_XL's warmup, its Q6_K rows
+    // slower on the CPU). The layer is not published yet, and only the graph's thread registers
+    lock.unlock();
     // EXPERT SPLIT only: the other cards' plans and each row's card (1.5 MiB a layer), read nowhere else (every use
     // checks the split or its cards first)
     const bool split = moe_cache_expert_split();
@@ -11903,6 +11908,7 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
         ok = cudaMemcpy(layer->d_act_ids, act_ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
              cudaMemset(layer->d_expect, 0, 4 * sizeof(uint32_t)) == cudaSuccess;
     }
+    lock.lock();
     if (!ok) {
         (void) cudaGetLastError();
         GGML_ABORT("MoE block hosted by the GPU: allocation failed");
