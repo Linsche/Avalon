@@ -9945,11 +9945,19 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
             // the previous pass's admissions land before this one computes (they copied during the draft); not the
             // restoration, which keeps one job queued until it ends (waiting for it held the answer's first pass for
             // its whole ~0.3 s)
-            session.idle_cv.wait(lock, [&] {
+            // bounded: the wait is for the hit rate only, and a fill's copy can queue (SDMA) behind the graph, which
+            // waits for this very layer's CPU rows (Qwen4 UD-Q5_K_XL, an image's prompt with the MTP draft: a hang)
+            const bool landed = session.idle_cv.wait_for(lock, std::chrono::milliseconds(20), [&] {
                 return ((!device.inflight || device.inflight_rewarm) &&
                         std::all_of(device.queue.begin(), device.queue.end(), [](const moe_cache_job & j) { return j.rewarm; })) ||
                     session.stopping || device.dead.load();
             });
+            static bool warned = false;
+            if (!landed && !warned) {
+                warned = true;
+                GGML_LOG_WARN("[moe-cache] CUDA%d: the previous pass's admissions did not land within 20 ms (their copy "
+                              "queued behind the graph), the pass goes on without them\n", device.physical);
+            }
         }
         moe_hosted_unpin_locked(st);
 
