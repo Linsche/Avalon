@@ -2563,6 +2563,10 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
             !ggml_cuda_should_fuse_mul_mat(up, gate, routed) ||
             !ggml_cuda_should_fuse_mul_mat(shared_up, shared_gate, shared) ||
             !up->src[0]->buffer ||
+            // routed experts in host memory are the MoE cache's hosted block, which wants its down right after the GLU
+            // (Qwen4-35B-A3B UD-Q5_K_XL's MTP layer: routed and shared experts both Q6_K, the shared ones moved in
+            // between, "MUL_MAT_ID with host weights outside a hosted MoE block")
+            !ggml_backend_buft_is_cuda(up->src[0]->buffer->buft) ||
             !ggml_is_quantized(up->src[0]->type)) {
         return false;
     }
