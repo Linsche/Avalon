@@ -24,6 +24,49 @@ RAM, and with less RAM than the experts take (~49 GiB) Avalon reads the missing 
 here is an NVMe SSD, a Kingston FURY Renegade (PCIe 4.0) running at PCIe 3.0, ~3.7 GB/s; a SATA SSD was not measured,
 and with less RAM the speed depends on it. Numbers with less RAM: [The RAM cache of experts](#the-ram-cache-of-experts).
 
+## This fork: RDNA2 (RX 6800) and Qwen4
+
+This is a fork of [freriadoc/Avalon](https://github.com/freriadoc/Avalon), the original, which is merged in regularly;
+everything else in this README describes the original. This fork adds:
+
+- **RDNA2 (gfx1030, RX 6800 16 GB) prefill speed.**
+  - QSA prompt attention by query, for any GQA ratio.
+  - A GDN prompt kernel with 64 state columns per block in registers.
+  - rocBLAS F16 for the large dense products, with F32 accumulation where it pays (`GGML_CUDA_RDNA2_BLAS_MIN`,
+    `GGML_CUDA_RDNA2_F16_ACC32=0` turn these off).
+  - Read-ahead of the PLE rows for the next batch of a prompt.
+- **[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)**, as in upstream llama.cpp (#33626).
+  - The `qwen4` pre-tokenizer and the chat template's compact thinking.
+  - The converter's merged tensors (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) are loaded as their two
+    halves.
+  - Its built-in MTP layer runs as the draft (no `-md`).
+  - Its vision projector runs (`--mmproj`).
+  - The experts go through Avalon's RAM expert cache.
+- **`--ple` / `--shard FILE,...`** (from upstream llama.cpp): the model's other GGUF shards given by path, in place of the
+  ones found by name. With Unsloth's split files the second shard holds only the per-layer embedding (engram) table, so
+  another quantization's table can be used, e.g. the UD-Q5_K_XL model with the Q8_0 table (same speed, ~6 GB more
+  RAM).
+- **Fixes.** These hangs and aborts were found with these models on RDNA2:
+  - a moved expert's fill stuck behind the graph;
+  - a deadlock at warmup;
+  - an image prompt with the MTP draft;
+  - the MTP layer's routed and shared experts in host memory;
+  - the fused up / gate kernel for short rows;
+  - quantized strided views;
+  - a server that did not end after SIGTERM.
+
+Measured on an RX 6800 16 GB, ROCm 7.2, PCIe 4.0, 62 GB RAM, with the MTP draft (2 tokens), Dec 2026:
+
+| model | generation, short | 8k prompt: prefill / generation |
+|---|---|---|
+| Qwen4-35B-A3B UD-Q5_K_XL (Unsloth) | 97 – 99 t/s | 1,490 – 1,630 / 70 – 74 t/s |
+| Qwen3.8-Flash-Next UD-IQ3_XXS (Unsloth) | — | 26k prompt: ~900 t/s prefill, ~44 – 60 t/s generation |
+
+On gfx1030 run with `HIP_ENABLE_DEFERRED_LOADING=0 GPU_MAX_HW_QUEUES=2` (a driver stall, see
+[freriadoc/Avalon#15](https://github.com/freriadoc/Avalon/pull/15)). The installer below installs the original; for this
+fork clone `https://github.com/Linsche/Avalon` and build with `-DAMDGPU_TARGETS=gfx1030` (see
+[Build](#build-linux-rocm)).
+
 ## Two ideas behind Avalon
 
 **Squeeze every last drop out of the hardware.** RAM, VRAM, CPU, PCIe link and GPU should all be busy, all the time,
