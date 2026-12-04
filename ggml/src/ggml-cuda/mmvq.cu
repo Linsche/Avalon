@@ -3390,6 +3390,18 @@ static void ggml_cuda_moe_cache_mmv_fused_t(
     const int64_t s11 = ne10_padded / QK8_1;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const float inf = std::numeric_limits<float>::infinity();
+    // the q8_1 of the result written by the kernel takes 2 rows per warp, which needs rows of more blocks than a warp's
+    // step over them twice (Qwen4-35B-A3B: IQ4_XS up / gate over n_embd 2048 is 8 blocks, the step 4): the kernel
+    // without it, then the quantization, as the callers' GGML_CUDA_MOE_Q8_FUSED=0
+    if (q8_dst && !(warp_size == QK8_1 && n_out % QK8_1 == 0 && (int) (n_in / ggml_cuda_type_traits<type>::qk) >
+                    2 * (get_vdr_mmvq(type) * warp_size / ggml_cuda_type_traits<type>::qi))) {
+        GGML_ASSERT(!dense && !side);
+        ggml_cuda_moe_cache_mmv_fused_t<type>(act_q8, up_entries_dev, gate_entries_dev, act_ids_dev, dst_dev, n_in, n_out,
+            n_hits, act_rows, up_min, up_max, gate_min, gate_max, stream, nullptr, 0, nullptr, groups, max_group, false, nullptr);
+        quantize_row_q8_1_cuda(dst_dev, nullptr, q8_dst, type, n_out, n_out, n_hits * n_out, n_hits * n_out,
+                               q8_stride * QK8_1, n_hits, 1, 1, stream);
+        return;
+    }
     if (up_min == -inf && up_max == inf && gate_min == -inf && gate_max == inf) {
         mul_mat_vec_q_moe_entries_launch<type, true, false>(
             up_entries_dev, gate_entries_dev, act_q8, act_ids_dev, dst_dev, n_in, init_fastdiv_values(act_rows), n_out,
