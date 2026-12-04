@@ -62,10 +62,59 @@ Measured on an RX 6800 16 GB, ROCm 7.2, PCIe 4.0, 62 GB RAM, with the MTP draft 
 | Qwen4-35B-A3B UD-Q5_K_XL (Unsloth) | 97 – 99 t/s | 1,490 – 1,630 / 70 – 74 t/s |
 | Qwen3.8-Flash-Next UD-IQ3_XXS (Unsloth) | — | 26k prompt: ~900 t/s prefill, ~44 – 60 t/s generation |
 
-On gfx1030 run with `HIP_ENABLE_DEFERRED_LOADING=0 GPU_MAX_HW_QUEUES=2` (a driver stall, see
-[freriadoc/Avalon#15](https://github.com/freriadoc/Avalon/pull/15)). The installer below installs the original; for this
-fork clone `https://github.com/Linsche/Avalon` and build with `-DAMDGPU_TARGETS=gfx1030` (see
-[Build](#build-linux-rocm)).
+The installer below installs the original. For this fork, follow the RDNA2 setup below.
+
+### RDNA2 setup (RX 6000 series)
+
+Without these steps, ROCm on RDNA2 aborts or hangs under Avalon's many copies. The tests were on an RX 6800 with Arch /
+CachyOS and ROCm 7.2.4, 10.1 and 10.2. Reports from other cards are welcome.
+
+1. **Build** for your card (`gfx1030` covers RX 6800 / 6800 XT / 6900 XT; RX 6700 XT is `gfx1031`, RX 6600 is
+   `gfx1032`):
+
+   ```bash
+   git clone https://github.com/Linsche/Avalon && cd Avalon
+   cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1030 -DCMAKE_BUILD_TYPE=Release -DGGML_HIP_NO_VMM=ON \
+     -DCMAKE_C_COMPILER=/opt/rocm/bin/amdclang -DCMAKE_CXX_COMPILER=/opt/rocm/bin/amdclang++ \
+     -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++
+   cmake --build build -j$(nproc) --target llama-server
+   ```
+
+2. **Make the runtime fixes:** run `scripts/rocr-fix.sh`. It writes into `rocr-fix/` and leaves the system ROCm
+   untouched. Run it again after every ROCm update.
+   - It patches a copy of ROCr. Its `BlitSdma::PendingBytes()` reads one slot past its ring and aborts the process
+     (`stl_vector.h` assertion) after a few minutes of work. One jump per place is changed so that the case returns 0.
+     Checked in 7.2.4, 10.1 and 10.2: still present.
+   - It builds a rocSOLVER stub. With ROCm 10.x and `HIP_ENABLE_DEFERRED_LOADING=0`, the real library aborts at start.
+   - On CachyOS it also tells you to fetch the generic Arch `libamdhip64`: the x86_64_v3 build crashes on gfx1030.
+
+3. **Turn GFXOFF off** (the GPU's idle power gating). With it on, copies by SDMA hang after the GPU was idle.
+   - Permanently: add the kernel parameter `amdgpu.ppfeaturemask=` with bit `0x8000` cleared, e.g. `0xffff7fff`.
+     Check after a reboot that it is in `/proc/cmdline`.
+   - For one session:
+     `printf '\x00\x00\x00\x00' | sudo tee /sys/kernel/debug/dri/0/amdgpu_gfxoff > /dev/null`.
+   - `HSA_ENABLE_SDMA=0` also avoids the hang, but costs ~12% prefill.
+
+4. **Run** with the environment, for example Qwen4 with MTP, images and Unsloth's Q8_0 engram table:
+
+   ```bash
+   hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir Qwen4-35B-A3B-GGUF \
+     --include "UD-Q5_K_XL/*" "Q8_0/*-00002-of-00002.gguf" mmproj-BF16.gguf
+   export LD_LIBRARY_PATH=$PWD/rocr-fix HIP_ENABLE_DEFERRED_LOADING=0 GPU_MAX_HW_QUEUES=2 HSA_ENABLE_SDMA=1
+   M=Qwen4-35B-A3B-GGUF
+   build/bin/llama-server -m $M/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
+     --ple $M/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf \
+     --mmproj $M/mmproj-BF16.gguf --no-mmproj-offload \
+     --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.5 -ubd 256 -ctkd q8_0 -ctvd q8_0 \
+     -c 131072 -b 4096 -ub 4096 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 --min-p 0.0 -t 7
+   ```
+
+   Why the environment:
+   - `HIP_ENABLE_DEFERRED_LOADING=0` and `GPU_MAX_HW_QUEUES=2`: a driver stall at the first launch of a kernel, see
+     [freriadoc/Avalon#15](https://github.com/freriadoc/Avalon/pull/15).
+   - `HSA_ENABLE_SDMA=1`: copies by the DMA engines, faster than by shader.
+
+   Without `--ple` the model's own Q5_1 table is used. MTP with 2 draft tokens is faster than 3 on the RX 6800.
 
 ## Two ideas behind Avalon
 
