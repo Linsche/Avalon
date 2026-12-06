@@ -11696,6 +11696,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_XS,
+    GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
 };
 
 static const ggml_type base_types[] = {
@@ -11724,6 +11725,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_XS,
+    GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K,
     GGML_TYPE_BF16,
 };
 
@@ -13260,10 +13262,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32,  512, 10, false, 128, n, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_K,  GGML_TYPE_F32,  512, 10, false, 128, n, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_KS, GGML_TYPE_F32,  512, 10, false, 128, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_K,  GGML_TYPE_F32,  512, 10, false, 128, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ5_K,  GGML_TYPE_F32,  512, 10, false, 128, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ6_K,  GGML_TYPE_F32,  512, 10, false, 128, n, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32,  512, 10, false, 256, n, 128));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 1024, 10, false, 128, n, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_K,  GGML_TYPE_F32, 1024, 10, false, 128, n, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_KS, GGML_TYPE_F32, 1024, 10, false, 128, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_K,  GGML_TYPE_F32, 1024, 10, false, 128, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ5_K,  GGML_TYPE_F32, 1024, 10, false, 128, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ6_K,  GGML_TYPE_F32, 1024, 10, false, 128, n, 512));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32, 1024, 10, false, 256, n, 128));
     }
     // a prompt batch: mm_ids_helper splits the tokens across several warps per expert
@@ -14356,13 +14364,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // the FP16 products of the block on the RDNA3 matrix cores (GGML_CUDA_MOE_F16=1 with GGML_CUDA_MOE_GROUPED=G): every
     // type they decode, at the sizes they are written for, the down plain and summed
-    for (ggml_type gu : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_NL}) {
+    for (ggml_type gu : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K}) {
         for (ggml_type d : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
             test_cases.emplace_back(new test_moe_block(gu, d, 64, 8, 2560, 640, 192));
             test_cases.emplace_back(new test_moe_block(gu, d, 64, 8, 2560, 640, 192, true));
         }
     }
     test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 512, 10, 2560, 640, 1024, true));
+    // the same at Qwen4-35B-A3B's sizes (2048 / 512, 256 experts, 8 a token): its gate/up and down types (down's rows of
+    // 512 values take the types of 256 values a block), past 512 tokens (down's separate rows)
+    for (ggml_type gu : {GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K}) {
+        for (ggml_type d : {GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K, GGML_TYPE_IQ4_NL}) {
+            test_cases.emplace_back(new test_moe_block(gu, d, 64, 8, 2048, 512, 640));
+            test_cases.emplace_back(new test_moe_block(gu, d, 64, 8, 2048, 512, 640, true));
+        }
+    }
+    test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K, 256, 8, 2048, 512, 1024, true));
+    test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ4_K, GGML_TYPE_IQ4_K, 64, 8, 2048, 512, 640, true));
+    // under 512 tokens: down summed in place (k_exp_f16's SUM instances)
+    for (ggml_type d : {GGML_TYPE_IQ5_K, GGML_TYPE_IQ6_K}) {
+        test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ4_K, d, 64, 8, 2048, 512, 192, true));
+    }
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true));

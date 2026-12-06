@@ -773,91 +773,62 @@ llama_model_loader::llama_model_loader(
         }
     }
 
-    // qwen4exp weights that read the same input, written by upstream's converter as one [a | b] tensor (a's rows, then
-    // b's): each half becomes the tensor it was, rows of the merged one, so that the model code sees separate weights
-    if (metadata && arch_name == "qwen4exp") {
-        struct merged_pair {
-            const char * merged;
-            const char * a;
-            const char * b;
+    // qwen4exp GGUFs of upstream's converter merge some tensors (rows of the first part, then of the second): each part
+    // becomes a tensor of its own, a range of the merged tensor's rows in the file (no copy)
+    if (metadata && llm_kv.arch == LLM_ARCH_QWEN4EXP) {
+        uint32_t hc = 0, inner = 0;
+        get_key(LLM_KV_HYPER_CONNECTION_COUNT, hc, false);
+        get_key(LLM_KV_SSM_INNER_SIZE, inner, false);
+        struct merged_split { const char * merged, * first, * second; int64_t second_rows; };   // second_rows 0: half
+        const merged_split splits[] = {
+            { "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", (int64_t) hc    },
+            { "hc_ffn_down_inject.weight",  "hc_ffn_down.weight",  "hc_ffn_inject.weight",  (int64_t) hc    },
+            { "attn_qkv_gate.weight",       "attn_qkv.weight",     "attn_gate.weight",      (int64_t) inner },
+            { "ssm_beta_alpha.weight",      "ssm_beta.weight",     "ssm_alpha.weight",      0               },
         };
-        static const merged_pair pairs[] = {
-            { "attn_qkv_gate",       "attn_qkv",       "attn_gate"      },
-            { "ssm_beta_alpha",      "ssm_beta",       "ssm_alpha"      },
-            { "hc_attn_down_inject", "hc_attn_down",   "hc_attn_inject" },
-            { "hc_ffn_down_inject",  "hc_ffn_down",    "hc_ffn_inject"  },
-        };
-        // rows of b: the gate is value_dim (ssm.inner_size) wide, beta and alpha one row per V head each, inject one per
-        // HC stream
-        auto get_u32 = [&](const std::string & key) -> int64_t {
-            const int kid = gguf_find_key(metadata, key.c_str());
-            if (kid < 0 || gguf_get_kv_type(metadata, kid) != GGUF_TYPE_UINT32) {
-                throw std::runtime_error(format("merged tensors need the key %s", key.c_str()));
-            }
-            return gguf_get_val_u32(metadata, kid);
-        };
-
-        std::vector<std::string> merged;
+        std::vector<std::pair<std::string, const merged_split *>> found;
         for (const auto & it : weights_map) {
             int layer = -1;
-            char tail[48] = {};
-            if (sscanf(it.first.c_str(), "blk.%d.%47[^.].weight", &layer, tail) == 2) {
-                for (const merged_pair & p : pairs) {
-                    if (strcmp(tail, p.merged) == 0) {
-                        merged.push_back(it.first);
-                    }
+            char tail[64] = {};
+            if (sscanf(it.first.c_str(), "blk.%d.%63s", &layer, tail) != 2) {
+                continue;
+            }
+            for (const merged_split & s : splits) {
+                if (strcmp(tail, s.merged) == 0) {
+                    found.push_back({ it.first, &s });
                 }
             }
         }
-        if (!merged.empty()) {
-            ggml_init_params params = { 2 * merged.size() * ggml_tensor_overhead(), nullptr, true };
+        if (!found.empty()) {
+            ggml_init_params params = { 2 * found.size() * ggml_tensor_overhead(), nullptr, true };
             ggml_context * ctx = ggml_init(params);
             contexts.emplace_back(ctx);
-            for (const std::string & name : merged) {
-                const int layer = atoi(name.c_str() + 4);
-                const llama_tensor_weight w = weights_map.at(name);
-                const ggml_tensor * t = w.tensor;
-                const merged_pair * p = nullptr;
-                for (const merged_pair & q : pairs) {
-                    if (name == format("blk.%d.%s.weight", layer, q.merged)) {
-                        p = &q;
-                    }
+            for (const auto & f : found) {
+                const llama_tensor_weight w = weights_map.at(f.first);
+                const ggml_tensor * m = w.tensor;
+                const int64_t n_second = f.second->second_rows > 0 ? f.second->second_rows : m->ne[1] / 2;
+                if (ggml_n_dims(m) != 2 || n_second <= 0 || n_second >= m->ne[1] ||
+                        (f.second->second_rows == 0 && m->ne[1] % 2 != 0)) {
+                    throw std::runtime_error(format("merged tensor '%s' of shape %s cannot be split", f.first.c_str(),
+                        llama_format_tensor_shape(m).c_str()));
                 }
-                GGML_ASSERT(p != nullptr);
-
-                int64_t n_b = 0;
-                if (strcmp(p->merged, "attn_qkv_gate") == 0) {
-                    n_b = get_u32(arch_name + ".ssm.inner_size");
-                } else if (strcmp(p->merged, "ssm_beta_alpha") == 0) {
-                    n_b = t->ne[1] / 2;
-                } else {
-                    n_b = get_u32(arch_name + ".hyper_connection.count");
-                }
-                const int64_t n_a = t->ne[1] - n_b;
-                // a's bytes end on a row, rows of a quantized type are whole blocks; the CPU backend wants the data of
-                // a mapped tensor aligned (32 bytes, as the file aligns its tensors)
-                if (ggml_n_dims(t) != 2 || n_a <= 0 || n_b <= 0 || !ggml_is_contiguous(t) || (n_a * t->nb[1]) % 32 != 0) {
-                    throw std::runtime_error(format("%s: cannot split it into %s and %s (%" PRId64 " x %" PRId64 ", %" PRId64 " rows of b)",
-                        name.c_str(), p->a, p->b, t->ne[0], t->ne[1], n_b));
-                }
-
-                const char * names[2] = { p->a, p->b };
-                const int64_t rows[2] = { n_a, n_b };
+                const int layer = atoi(f.first.c_str() + 4);
+                const int64_t rows[2] = { m->ne[1] - n_second, n_second };
+                const char * names[2] = { f.second->first, f.second->second };
                 size_t offs = w.offs;
-                for (int h = 0; h < 2; h++) {
-                    const int64_t ne[2] = { t->ne[0], rows[h] };
-                    ggml_tensor * half = ggml_new_tensor(ctx, t->type, 2, ne);
-                    const std::string hname = format("blk.%d.%s.weight", layer, names[h]);
-                    ggml_set_name(half, hname.c_str());
-                    if (weights_map.count(hname)) {
-                        throw std::runtime_error(format("%s: %s is in the file too", name.c_str(), hname.c_str()));
+                for (int p = 0; p < 2; p++) {
+                    ggml_tensor * t = ggml_new_tensor_2d(ctx, m->type, m->ne[0], rows[p]);
+                    const std::string tname = format("blk.%d.%s", layer, names[p]);
+                    ggml_set_name(t, tname.c_str());
+                    if (weights_map.count(tname)) {
+                        throw std::runtime_error(format("merged tensor '%s': '%s' is also in the file", f.first.c_str(), tname.c_str()));
                     }
-                    weights_map.emplace(hname, llama_tensor_weight(files.at(w.idx).get(), w.idx, offs, half));
-                    offs += ggml_nbytes(half);
+                    weights_map.emplace(tname, llama_tensor_weight(files.at(w.idx).get(), w.idx, offs, t));
+                    offs += ggml_nbytes(t);
                 }
-                weights_map.erase(name);
+                weights_map.erase(f.first);
             }
-            LLAMA_LOG_INFO("%s: %zu merged tensors loaded as their two halves\n", __func__, merged.size());
+            LLAMA_LOG_INFO("%s: %zu merged tensors split in two\n", __func__, found.size());
         }
     }
 
