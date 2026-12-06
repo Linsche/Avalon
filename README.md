@@ -35,13 +35,14 @@ everything else in this README describes the original. This fork adds:
   - rocBLAS F16 for the large dense products, with F32 accumulation where it pays (`GGML_CUDA_RDNA2_BLAS_MIN`,
     `GGML_CUDA_RDNA2_F16_ACC32=0` turn these off).
   - Read-ahead of the PLE rows for the next batch of a prompt.
-- **[Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)**, as in upstream llama.cpp (#33626).
-  - The `qwen4` pre-tokenizer and the chat template's compact thinking.
-  - The converter's merged tensors (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) are loaded as their two
-    halves.
-  - Its built-in MTP layer runs as the draft (no `-md`).
-  - Its vision projector runs (`--mmproj`).
-  - The experts go through Avalon's RAM expert cache.
+- **Qwen4-35B-A3B extras.** The original loads Qwen4 itself since
+  [#100](https://github.com/freriadoc/Avalon/pull/100), see [Qwen4-35B-A3B](#qwen4-35b-a3b); its loading code replaced
+  ours. On top of it this fork has:
+  - Unsloth's GGUFs (UD-Q5_K_XL measured) with their built-in MTP layer as the draft (no `-md`) and the vision
+    projector (`--mmproj`);
+  - the chat template's compact thinking (`<think></think>`) and `reasoning_effort` `off` in the chat parser, and
+    Qwen4's template in `models/templates`;
+  - the converter's Qwen4 fixes (`conversion/qwen4exp.py`).
 - **`--ple` / `--shard FILE,...`** (from upstream llama.cpp): the model's other GGUF shards given by path, in place of the
   ones found by name. With Unsloth's split files the second shard holds only the per-layer embedding (engram) table, so
   another quantization's table can be used, e.g. the UD-Q5_K_XL model with the Q8_0 table (same speed, ~6 GB more
@@ -55,12 +56,12 @@ everything else in this README describes the original. This fork adds:
   - quantized strided views;
   - a server that did not end after SIGTERM.
 
-Measured on an RX 6800 16 GB, ROCm 7.2, PCIe 4.0, 62 GB RAM, with the MTP draft (2 tokens), Dec 2026:
+Measured on an RX 6800 16 GB, ROCm 10.2, PCIe 4.0, 62 GB RAM, with the MTP draft (2 tokens), Dec 2026:
 
 | model | generation, short | 8k prompt: prefill / generation |
 |---|---|---|
 | Qwen4-35B-A3B UD-Q5_K_XL (Unsloth) | 97 – 99 t/s | 1,490 – 1,630 / 70 – 74 t/s |
-| Qwen3.8-Flash-Next UD-IQ3_XXS (Unsloth) | — | 26k prompt: ~900 t/s prefill, ~44 – 60 t/s generation |
+| Qwen3.8-Flash-Next UD-IQ3_XXS (Unsloth) | 44 – 60 t/s | ~950 t/s / — |
 
 The installer below installs the original. For this fork, follow the RDNA2 setup below.
 
