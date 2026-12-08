@@ -41,6 +41,7 @@
 #include "ggml-cuda/mk.cuh"
 #include "ggml-cuda/gdn-wmma.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/gdn-ab.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -956,20 +957,19 @@ void ggml_cuda_prime_queues(int device) {
             k_queue_prime<<<1, 1, 0, stream>>>();
             ctx->primed = true;
         }
-        if (ctx->fattn_private > ctx->primed_private || ctx->fattn_lanes > ctx->primed_lanes) {
+        if (ctx->fattn_private > ctx->primed_private) {
             size_t got = 0;
             scratch_prime_t k = ggml_cuda_pick_scratch_prime(ctx->fattn_private, got);
             if (k) {
-                // the grid of the largest launch: the scratch is sized on the dispatch (HSA_SCRATCH_SINGLE_LIMIT)
-                if (ctx->fattn_lanes > 0) {
-                    k<<<ctx->fattn_grid, ctx->fattn_block, 0, stream>>>(nullptr, 0);
-                } else {
-                    k<<<1, WARP_SIZE, 0, stream>>>(nullptr, 0);
-                }
-                GGML_LOG_INFO("%s: %s: queue scratch for %zu B of private memory per thread (prime kernel %zu B), %zu threads\n",
-                        __func__, ctx->name.c_str(), ctx->fattn_private, got, ctx->fattn_lanes);
+                // the scratch is sized on the dispatch (HSA_SCRATCH_SINGLE_LIMIT), up to every thread the device holds:
+                // a grid past that (64 blocks of 256 per CU) sizes it as the largest launch of any kernel of that
+                // private memory (the dense attention of a few queries fills the device: 86016 threads on an RX 7900 XT)
+                const int blocks = 64*ggml_cuda_info().devices[device].nsm;
+                k<<<blocks, 256, 0, stream>>>(nullptr, 0);
+                GGML_LOG_INFO("%s: %s: queue scratch for %zu B of private memory per thread (prime kernel %zu B)\n",
+                        __func__, ctx->name.c_str(), ctx->fattn_private, got);
                 ctx->primed_private = got;
-                ctx->primed_lanes = ctx->fattn_lanes;
+                ctx->primed_lanes = (size_t) blocks*256;
             }
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1470,10 +1470,15 @@ static ggml_backend_buffer_t ggml_backend_cuda_borrowed_buffer_type_alloc_buffer
             ggml_backend_cuda_buffer_interface, buf_ctx, size);
 }
 
+static bool ggml_backend_cuda_buffer_lent(ggml_backend_buffer_t buf) {
+    return buf && ggml_backend_buffer_is_cuda(buf) && ((ggml_backend_cuda_buffer_context *) buf->context)->moe_cache_session;
+}
+
 ggml_backend_buffer_type_t ggml_backend_cuda_borrowed_buffer_type(
         int device, void * session, ggml_backend_t backend) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
+    ggml_moe_cache.lent = ggml_backend_cuda_buffer_lent;
 
     static std::vector<ggml_backend_buffer_type *> types;
     for (ggml_backend_buffer_type * type : types) {
@@ -2766,7 +2771,7 @@ void ggml_cuda_f16_image_lost(const ggml_tensor * dst, const ggml_tensor * src1)
 bool ggml_cuda_dense_f16_applies(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 size_t ggml_cuda_dense_f16_min_bytes(const ggml_tensor * src0);
 void ggml_cuda_dense_f16(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, char * w16, size_t w16_bytes,
-        cudaStream_t stream, const void * x16 = nullptr);
+        cudaStream_t stream, const void * x16 = nullptr, const ggml_cuda_dense_f16_res * res = nullptr);
 bool ggml_cuda_dense_f16_image_applies(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 // the image a product of out can read (ggml_cuda_img_kind), -1: none
@@ -2784,7 +2789,8 @@ static int ggml_cuda_f16_image_kind(const ggml_tensor * mm, const ggml_tensor * 
     const int cc = ggml_cuda_info().devices[device].cc;
     switch (ggml_cuda_mul_mat_get_path(src0, src1, mm, device)) {
         case GGML_CUDA_MM_CUBLAS: {
-            if (ggml_cuda_dense_f16_applies(cc, src0, src1, mm)) {
+            // the gate products of the gated delta net read the F32 activation themselves (gdn-ab.cu)
+            if (ggml_cuda_dense_f16_applies(cc, src0, src1, mm) || ggml_cuda_gdn_ab_applies(cc, mm)) {
                 return -1;
             }
             const ggml_type t = ggml_cuda_cublas_compute_type(src0, src1, mm, cc);
@@ -2961,8 +2967,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         // the weight decoded into the scratch
         const ggml_tensor * scratch_t = dst->src[GGML_SCHED_SCRATCH_SRC];
         ctx.mmq_scratch_last = nullptr;
-        ggml_cuda_dense_f16(src0, src1, dst, (char *) scratch_t->data, ggml_nbytes(scratch_t), ctx.stream(), ctx.x16_p);
+        ggml_cuda_dense_f16(src0, src1, dst, (char *) scratch_t->data, ggml_nbytes(scratch_t), ctx.stream(), ctx.x16_p,
+                ctx.x16_res.x ? &ctx.x16_res : nullptr);
         ctx.x16_mm = nullptr;
+        ctx.x16_res = ggml_cuda_dense_f16_res();
         return;
     }
 
@@ -5809,10 +5817,11 @@ static bool ggml_cuda_hc_post_norm_fusable(const ggml_cgraph * cgraph, int i) {
 
 // hc-mix.cu
 bool ggml_cuda_hc_upmix_supported(int cc, const ggml_tensor * mm, const ggml_tensor * pre);
+size_t ggml_cuda_hc_upmix_scratch_size(const ggml_tensor * mm, const ggml_tensor * pre);
 void ggml_cuda_hc_upmix(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre, const ggml_tensor * res,
         const ggml_tensor * w_norm, bool res16);
 
-// the gate of a hyper-connection read and its mix (qwen4exp, build_hc_mix): MUL_MAT (W_up, Q8_0) of a prompt batch at i,
+// the gate of a hyper-connection read and its mix (qwen4exp, build_hc_mix): MUL_MAT (W_up, Q8_0 or BF16) of a prompt batch at i,
 // the view of its result, DSV4_HC_PRE (gated) -> one kernel (hc-mix.cu). The mix's node, or -1: the nodes are not those,
 // or the mix lies over the streams it reads
 static int ggml_cuda_hc_upmix_match(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
@@ -5860,6 +5869,31 @@ static void ggml_cuda_hc_xn_count(const ggml_tensor * mul, bool lazy) {
         g_hc_xn_count.lazy += lazy;
     }
 }
+// The one product of the normalized streams `mul` from `first` on other than the inject (k_inject) when it is BF16
+// (Qwen4-35B-A3B's hc_ffn_down) and the FP16 kernel can read their FP16 image (ggml_cuda_hc_down16): no q8_1 image then,
+// the producer writes the FP16 one in the streams' memory. nullptr: none, another type, or two products
+static const ggml_tensor * ggml_cuda_hc_bf16_down(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
+        const int first, const ggml_tensor * mul, const int k_inject) {
+    const ggml_tensor * down = nullptr;
+    for (int k = first; k < cgraph->n_nodes; k++) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (n == mul || k == k_inject || ggml_cuda_is_view_or_noop(n) || n->op != GGML_OP_MUL_MAT || !n->src[1] || n->src[1]->view_src != mul) {
+            continue;
+        }
+        if (down) {
+            return nullptr;
+        }
+        down = n;
+    }
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (!down || down->src[0]->type != GGML_TYPE_BF16 || down->ne[1] <= 8 || ggml_get_op_params_i32(down, 3) != GGML_PREC_DEFAULT ||
+            down->src[1]->view_offs != 0 || ggml_nelements(down->src[1]) != ggml_nelements(mul) ||
+            !ggml_cuda_dense_f16_image_applies(cc, down->src[0], down->src[1], down)) {
+        return nullptr;
+    }
+    return down;
+}
+
 static bool ggml_cuda_hc_xn_lazy_ok(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int first,
         const ggml_tensor * mul, const int k_inject, const ggml_cuda_img & img, const ggml_tensor * img_mm) {
     static const bool on = !getenv("GGML_CUDA_HC_XN_LAZY") || atoi(getenv("GGML_CUDA_HC_XN_LAZY")) != 0;
@@ -5872,7 +5906,9 @@ static bool ggml_cuda_hc_xn_lazy_ok(const ggml_backend_cuda_context * cuda_ctx, 
         }
         return false;
     };
-    if (!on || !img.p || img.kind != GGML_CUDA_IMG_Q8_1_D4 || !img_mm) {
+    // no q8_1 image: a BF16 down reads the FP16 image instead
+    const ggml_tensor * down_bf16 = on && !img.p ? ggml_cuda_hc_bf16_down(cuda_ctx, cgraph, first, mul, k_inject) : nullptr;
+    if (!on || (!down_bf16 && (!img.p || img.kind != GGML_CUDA_IMG_Q8_1_D4 || !img_mm))) {
         return no("no q8_1 image", nullptr);
     }
     const auto reads = [&](const ggml_tensor * n) {
@@ -5886,11 +5922,11 @@ static bool ggml_cuda_hc_xn_lazy_ok(const ggml_backend_cuda_context * cuda_ctx, 
     int k_pre = -1;
     for (int k = first; k < cgraph->n_nodes; k++) {
         const ggml_tensor * n = cgraph->nodes[k];
-        if (n == mul || ggml_cuda_is_view_or_noop(n) || !reads(n) || k == k_inject || n == img_mm) {
+        if (n == mul || ggml_cuda_is_view_or_noop(n) || !reads(n) || k == k_inject || (img_mm && n == img_mm) || n == down_bf16) {
             continue;
         }
         // a product of the image's group: the same activation, a Q8_0 matrix, batched (MMQ reads the q8_1 image)
-        if (k_pre < 0 && n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0 && n->src[1] && n->src[1]->view_src == mul &&
+        if (k_pre < 0 && img_mm && n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0 && n->src[1] && n->src[1]->view_src == mul &&
                 img_mm->src[1] && n->src[1]->data == img_mm->src[1]->data && ggml_are_same_shape(n->src[1], img_mm->src[1]) &&
                 ggml_get_op_params_i32(n, 3) == GGML_PREC_DEFAULT && n->ne[1] > 8) {
             continue;
@@ -5994,7 +6030,9 @@ static bool ggml_cuda_hc_down16(ggml_backend_cuda_context * cuda_ctx, const ggml
         const int k_inject, ggml_cuda_img * img) {
     static const bool on = !getenv("GGML_CUDA_HC_DOWN16") || atoi(getenv("GGML_CUDA_HC_DOWN16")) != 0;
     cuda_ctx->x16_mm = nullptr;
-    if (!on || !img->p || img->kind != GGML_CUDA_IMG_Q8_1_D4) {
+    cuda_ctx->x16_res = ggml_cuda_dense_f16_res();
+    // the q8_1 image of Q8_0 products, or none for a BF16 down (ggml_cuda_hc_bf16_down)
+    if (!on || (img->p && img->kind != GGML_CUDA_IMG_Q8_1_D4)) {
         return false;
     }
     const ggml_tensor * down = nullptr;
@@ -6010,12 +6048,15 @@ static bool ggml_cuda_hc_down16(ggml_backend_cuda_context * cuda_ctx, const ggml
     }
     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     if (!down || !ggml_cuda_dense_f16_image_applies(cc, down->src[0], down->src[1], down) ||
-            down->src[1]->view_offs != 0 || ggml_nelements(down->src[1]) != ggml_nelements(mul)) {
+            down->src[1]->view_offs != 0 || ggml_nelements(down->src[1]) != ggml_nelements(mul) ||
+            (!img->p && down->src[0]->type != GGML_TYPE_BF16)) {
         return false;
     }
     const ggml_tensor * scratch_t = down->src[GGML_SCHED_SCRATCH_SRC];
     const size_t scales = GGML_PAD((size_t) mul->ne[1]*mul->ne[2]*sizeof(float), 64);
-    if (!scratch_t || !scratch_t->data || (uintptr_t) scratch_t->data % 16 != 0 || ggml_nbytes(scratch_t) < ggml_nbytes(down->src[0])/34*64 ||
+    // the weight decoded to FP16: all of a Q8_0 one, at least 256 rows of a BF16 one (ggml_cuda_dense_f16 goes by slices)
+    const size_t w16 = down->src[0]->type == GGML_TYPE_BF16 ? ggml_cuda_dense_f16_min_bytes(down->src[0]) : ggml_nbytes(down->src[0])/34*64;
+    if (!scratch_t || !scratch_t->data || (uintptr_t) scratch_t->data % 16 != 0 || ggml_nbytes(scratch_t) < w16 ||
             (uintptr_t) mul->data % 64 != 0 || scales + ggml_nelements(mul)*sizeof(half) > ggml_cuda_nbytes_own(mul)) {
         return false;
     }
@@ -6023,6 +6064,29 @@ static bool ggml_cuda_hc_down16(ggml_backend_cuda_context * cuda_ctx, const ggml
     img->kind = GGML_CUDA_IMG_F16;
     cuda_ctx->x16_mm = down;
     cuda_ctx->x16_p  = img->p;
+    return true;
+}
+
+// The down of unwritten normalized streams (ggml_cuda_hc_down16 said yes) without their FP16 image either
+// (GGML_CUDA_HC_DOWN_RES=0: the image): the product reads the streams the norm read (res: F32, or FP16 when res16; ns
+// streams contiguous in a token, tokens tok_bytes apart), times the norm's scale as it stages them, the norm's weights w
+// folded into its FP16 weight. The producer then writes 2 bytes a value less (312 MB at 19k tokens of Qwen4-35B-A3B,
+// 0.5 ms of its 1.8) and the down reads as many bytes as before
+static bool ggml_cuda_hc_down_res(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_img * img, const ggml_tensor * mul, const void * res,
+        const bool res16, const bool contiguous, const size_t tok_bytes, const ggml_tensor * w) {
+    static const bool on = !getenv("GGML_CUDA_HC_DOWN_RES") || atoi(getenv("GGML_CUDA_HC_DOWN_RES")) != 0;
+    if (!on || !contiguous || !res || (uintptr_t) res % 16 != 0 || tok_bytes % 16 != 0 || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+            ggml_nelements(w) != mul->ne[0]*mul->ne[1] || (uintptr_t) w->data % 8 != 0 || mul->ne[0] % 64 != 0) {
+        return false;
+    }
+    *img = ggml_cuda_img();
+    cuda_ctx->x16_p            = nullptr;
+    cuda_ctx->x16_res.x         = res;
+    cuda_ctx->x16_res.x16       = res16;
+    cuda_ctx->x16_res.tok_bytes = tok_bytes;
+    cuda_ctx->x16_res.scales    = (const float *) mul->data;
+    cuda_ctx->x16_res.wn        = (const float *) w->data;
+    cuda_ctx->x16_res.ns        = (int) mul->ne[1];
     return true;
 }
 
@@ -6128,6 +6192,91 @@ static bool ggml_cuda_norm_gate_match(const ggml_cgraph * cgraph, const int i, i
     return ggml_can_fuse_subgraph_ext(cgraph, nodes, 4, ops, &out_idx, 1);
 }
 
+// the out of a gated norm (rms_norm(x) * w * sigmoid(gate)) may take the memory of x or of gate exactly, not of w
+static bool ggml_cuda_norm_gate_alias_ok(const ggml_tensor * out, const ggml_tensor * x, const ggml_tensor * gate, const ggml_tensor * w) {
+    const char * lo = (const char *) out->data, * hi = lo + ggml_nbytes(out);
+    const ggml_tensor * ins[3] = { x, gate, w };
+    for (int j = 0; j < 3; j++) {
+        const char * il = (const char *) ins[j]->data, * ih = il + ggml_nbytes(ins[j]);
+        const bool exact = j < 2 && il == lo && ih == hi && ggml_is_contiguous(ins[j]);
+        if (!exact && il < hi && lo < ih) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// GGML_CUDA_GDN_O16=1 (with GGML_CUDA_GDN_F16): a prompt batch's GDN (node i) writes its output in FP16 when its one reader is
+// a gated norm whose out is read only by an FP16 product right after it: the norm then reads FP16 and writes FP16, and the
+// product reads it (compact FP16, row r at r * 128 halves, in the GDN's and the norm's own memory: none added).
+// The GDN does it only when it takes the chunks of 64 on the conv's FP16 (ggml_cuda_gdn_f16)
+static bool ggml_cuda_gdn_out16_plan(const ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool on = getenv("GGML_CUDA_GDN_O16") && atoi(getenv("GGML_CUDA_GDN_O16")) != 0;
+    const ggml_tensor * gdn = cgraph->nodes[i];
+    if (!on || !ggml_cuda_gdn_f16() || ggml_cuda_fusion_disabled() || !ggml_cuda_gdn_wmma_usable(gdn)) {
+        return false;
+    }
+    const ggml_tensor * v = gdn->src[2];
+    if (v->ne[0] != 128 || v->ne[3] != 1) {
+        return false;
+    }
+    const size_t att = (size_t) ggml_nelements(v) * sizeof(float);
+    int jn = -1;
+    for (int j = i + 1; j < cgraph->n_nodes; j++) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            const ggml_tensor * t = n->src[s];
+            if (t == nullptr || ggml_cuda_view_root(t) != gdn || (t->view_src == gdn && t->view_offs >= att)) {
+                continue;   // not the GDN's, or its states
+            }
+            if (jn < 0 && n->op == GGML_OP_RMS_NORM && s == 0 && t->view_src == gdn && t->view_offs == 0 && t->type == GGML_TYPE_F32 &&
+                    t->ne[0] == 128 && ggml_is_contiguous(t) && (size_t) ggml_nelements(t) * sizeof(float) == att) {
+                jn = j;
+                continue;
+            }
+            return false;
+        }
+    }
+    int idx[3];
+    if (jn < 0 || !ggml_cuda_norm_gate_match(cgraph, jn, idx)) {
+        return false;
+    }
+    const ggml_tensor * rms = cgraph->nodes[jn], * mul_w = cgraph->nodes[idx[0]], * sig = cgraph->nodes[idx[1]];
+    const ggml_tensor * out = cgraph->nodes[idx[2]];
+    const ggml_tensor * w = mul_w->src[0] == rms ? mul_w->src[1] : mul_w->src[0];
+    if (((rms->flags | mul_w->flags | sig->flags | out->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            !ggml_cuda_norm_gate_alias_ok(out, rms->src[0], sig->src[0], w) || (uintptr_t) out->data % 16 != 0 ||
+            !ggml_is_contiguous(rms->src[0])) {
+        return false;
+    }
+    {   // FP16 out compact: row r over FP32 rows r / 2 of gate, read by other waves: out apart from gate
+        const ggml_tensor * gate = sig->src[0];
+        const char * lo = (const char *) out->data, * hi = lo + ggml_nbytes(out);
+        const char * gl = (const char *) gate->data, * gh = gl + ggml_nbytes(gate);
+        if (gl < hi && lo < gh) {
+            return false;
+        }
+    }
+    const ggml_tensor * mm = nullptr;
+    for (int j = idx[2] + 1; j < cgraph->n_nodes && !mm; j++) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            mm = cgraph->nodes[j];
+        }
+    }
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (!mm || mm->op != GGML_OP_MUL_MAT || ggml_cuda_view_root(mm->src[1]) != out || mm->src[1]->view_offs != 0 ||
+            ggml_nelements(mm->src[1]) != ggml_nelements(out) || mm->src[0]->type != GGML_TYPE_Q8_0 ||
+            !ggml_cuda_only_image_reader(cgraph, idx[2], out, mm) || !ggml_cuda_dense_f16_image_applies(cc, mm->src[0], mm->src[1], mm)) {
+        return false;
+    }
+    const ggml_tensor * scratch_t = mm->src[GGML_SCHED_SCRATCH_SRC];
+    return scratch_t && scratch_t->data && (uintptr_t) scratch_t->data % 16 == 0 &&
+           ggml_nbytes(scratch_t) >= ggml_cuda_dense_f16_min_bytes(mm->src[0]);
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -6135,6 +6284,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // the gated delta net's gate products of a prompt batch, beta then alpha of the same activation (views in between):
+    // one kernel that reads the activation once (gdn-ab.cu), in place of two hipBLASLt products and its BF16 conversion
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_gdn_ab_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, node)) {
+        int j = i + 1;
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            j++;
+        }
+        ggml_tensor * other = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+        const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const char * pa = (const char *) a->data, * pb = (const char *) b->data;
+            return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+        };
+        if (other && other->op == GGML_OP_MUL_MAT && other->src[1] == node->src[1] &&
+                (other->flags & GGML_TENSOR_FLAG_COMPUTE) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_cuda_gdn_ab_applies(ggml_cuda_info().devices[cuda_ctx->device].cc, other) &&
+                !overlaps(node, node->src[1]) && !overlaps(other, node->src[1]) && !overlaps(node, other)) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                GGML_LOG_INFO("%s: the gated delta net's gate products in one kernel (%s, %s)\n", __func__, node->src[0]->name, other->src[0]->name);
+            }
+            ggml_cuda_gdn_ab(*cuda_ctx, node, other);
+            return j - i;
+        }
+    }
 
     // the mean of groups of gathered rows, as qwen4exp's indexer pools a block's raw keys (build_qsa_sel): GET_ROWS,
     // RESHAPE [n, n_group, n_out], CONT of the first VIEW [n, n_out], an ADD per following VIEW, SCALE; one kernel
@@ -6396,6 +6571,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (sc_idx > 0) {
                 cuda_ctx->conv_qk_inplace.erase(cgraph->nodes[sc_idx]);
             }
+            cuda_ctx->conv_out_f16.erase(m.out);
             // a prompt batch whose q/k norm was not allocated (GGML_TENSOR_FLAG_ELIDED, graph_optimize): the norm goes
             // to the q and k channels of the conv's own output, which nothing else reads; else it takes memory after all
             if (sc_idx > 0 && (cgraph->nodes[sc_idx]->flags & GGML_TENSOR_FLAG_ELIDED)) {
@@ -6405,10 +6581,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 if (m.has_row_tail && ggml_cuda_conv_low_channels_unread(cgraph, sc_idx, m.out, n_qk)) {
                     float eps;
                     memcpy(&eps, rms->op_params, sizeof(float));
+                    // a row tail: the chunked gated delta rule and the norm are the output's only readers
+                    // (ggml_cuda_conv_alias_root), so it may be FP16 for the chunks of 64
+                    const bool f16 = ggml_cuda_gdn_f16() && state->ne[1] % 128 == 0 &&
+                                     (ggml_cuda_ssm_conv_long_t() & (ggml_cuda_ssm_conv_long_t() - 1)) == 0;
                     ggml_cuda_op_ssm_conv_cached(*cuda_ctx, st, ids, row, m.x, m.w, (float *) m.out->data,
                                                  state->ne[1], m.x->ne[0], state->ne[2], m.silu, m.slots,
-                                                 nullptr, n_qk, eps, ggml_get_op_params_f32(sc, 0), true, m.row_tail, true);
+                                                 nullptr, n_qk, eps, ggml_get_op_params_f32(sc, 0), true, m.row_tail, true, f16);
                     cuda_ctx->conv_qk_inplace[sc] = m.out;
+                    if (f16) {
+                        cuda_ctx->conv_out_f16.insert(m.out);
+                    }
                     return sc_idx - i;
                 }
                 ggml_cuda_elided_rescue(cuda_ctx, cgraph, sc_idx - 1);
@@ -6548,6 +6731,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
+        cuda_ctx->gdn_o16 = ggml_cuda_gdn_out16_plan(cuda_ctx, cgraph, i) ? node : nullptr;
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
@@ -7289,6 +7473,29 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 return true;
             };
+            // its x the FP16 output of the GDN before it (ggml_cuda_gdn_out16_plan, which checked all of this): FP16 out,
+            // read by the product right after it
+            if (cuda_ctx->gdn_o16_done != nullptr && x->view_src == cuda_ctx->gdn_o16_done) {
+                cuda_ctx->gdn_o16_done = nullptr;
+                GGML_ASSERT(aliasing_ok());
+                const ggml_tensor * mm = nullptr;
+                for (int j = out_idx + 1; j < cgraph->n_nodes && !mm; j++) {
+                    if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                        mm = cgraph->nodes[j];
+                    }
+                }
+                GGML_ASSERT(mm && mm->op == GGML_OP_MUL_MAT && ggml_cuda_view_root(mm->src[1]) == out);
+                ggml_cuda_op_rms_norm_mul_sigmoid_gate_h16(*cuda_ctx, node, w, gate, out);
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    GGML_LOG_INFO("%s: gated norm in FP16 between %s and %s\n", __func__, x->view_src->name, mm->name);
+                }
+                cuda_ctx->x16_mm  = mm;
+                cuda_ctx->x16_p   = out->data;
+                cuda_ctx->x16_res = ggml_cuda_dense_f16_res();
+                return count - 1;
+            }
             if (aliasing_ok()) {
                 // the q8_1 of the output too when the next product reads it (whole warps per q8_1 block)
                 void * q8_1 = x->ne[0] % QK8_1 == 0 ? ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, out_idx) : nullptr;
@@ -7312,6 +7519,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return count - 1;
             }
         }
+        GGML_ASSERT(!(cuda_ctx->gdn_o16_done && ggml_cuda_view_root(node->src[0]) == cuda_ctx->gdn_o16_done) &&
+                    "a GDN's FP16 output read by a norm that does not know it");
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
@@ -7426,6 +7635,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 if ((mul->flags & GGML_TENSOR_FLAG_HALF) && !lazy) {
                     ggml_cuda_elided_rescue(cuda_ctx, cgraph, i + 1);   // reserved at half, written as F32 after all
+                }
+                if (down16) {
+                    const ggml_tensor * x = node->src[0];
+                    ggml_cuda_hc_down_res(cuda_ctx, &img, mul, x->data, false, x->nb[1] == (size_t) x->ne[0]*sizeof(float), x->nb[2],
+                            mul->src[0] == node ? mul->src[1] : mul->src[0]);
                 }
                 ggml_cuda_op_rms_norm_mul_inject(*cuda_ctx, node, mul, mm, img, nullptr, nullptr, lazy);
                 ggml_cuda_hc_xn_count(mul, lazy);
@@ -7571,6 +7785,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 if ((mul->flags & GGML_TENSOR_FLAG_HALF) && !lazy) {
                     ggml_cuda_elided_rescue(cuda_ctx, cgraph, i + 5);
+                }
+                if (down16) {
+                    // the combined streams as the kernel writes them: contiguous, FP16 or F32
+                    ggml_cuda_hc_down_res(cuda_ctx, &img, mul, post->data, dst16, true,
+                            (size_t) post->ne[0]*post->ne[1]*(dst16 ? sizeof(half) : sizeof(float)), mul->src[0] == rms ? mul->src[1] : mul->src[0]);
                 }
                 ggml_cuda_op_rms_norm_mul_inject(*cuda_ctx, rms, mul, mm, img, node, cgraph->nodes[i + 2], lazy, x16, dst16);
                 if (dst16) {
@@ -8812,7 +9031,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (cudaMalloc((void **) &cuda_ctx->q8_1_reuse.buf, size) == cudaSuccess &&
                 cudaMalloc((void **) &cuda_ctx->q8_1_out.buf, size) == cudaSuccess &&
                 cudaMalloc((void **) &cuda_ctx->q8_1_out.count, size / sizeof(block_q8_1) * sizeof(unsigned)) == cudaSuccess &&
-                cudaMemset(cuda_ctx->q8_1_out.count, 0, size / sizeof(block_q8_1) * sizeof(unsigned)) == cudaSuccess) {
+                ggml_cuda_memset_now(cuda_ctx->q8_1_out.count, 0, size / sizeof(block_q8_1) * sizeof(unsigned)) == cudaSuccess) {
             cuda_ctx->q8_1_reuse.size = size;
         } else {
             (void) cudaGetLastError();
@@ -9012,6 +9231,10 @@ static bool ggml_cuda_hc_mix_planned(const ggml_backend_cuda_context * cuda_ctx,
         if (n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0 && n->ne[1] > 8) {
             continue;
         }
+        // a BF16 down that reads the FP16 image (the only product then, ggml_cuda_hc_bf16_down)
+        if (n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_BF16 && n == ggml_cuda_hc_bf16_down(cuda_ctx, cgraph, first, mul, k_inject)) {
+            continue;
+        }
         if (n->op != GGML_OP_DSV4_HC_PRE || mixed) {
             return false;
         }
@@ -9042,13 +9265,16 @@ static bool ggml_cuda_hc_xn_planned(const ggml_backend_cuda_context * cuda_ctx, 
     const ggml_tensor * rms = cgraph->nodes[i], * mul = cgraph->nodes[i + 1];
     if (rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || mul->src[0] != rms || mul->src[1] == rms || rms->type != GGML_TYPE_F32 ||
             rms->ne[1] != 4 || rms->ne[2] <= 256 || rms->ne[3] != 1 || !ggml_are_same_shape(rms, mul) || !ggml_is_contiguous(mul) ||
-            rms->view_src || mul->view_src || ((rms->flags | mul->flags) & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_ALIAS)) ||
-            (with_scratch && rms->src[GGML_SCHED_SCRATCH_SRC] == nullptr)) {
+            rms->view_src || mul->view_src || ((rms->flags | mul->flags) & (GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_ALIAS))) {
         return false;
     }
     int k = i + 2;
     while (k < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
         k++;
+    }
+    // the q8_1 image is written in the norm's scratch; a BF16 down's FP16 image needs none
+    if (with_scratch && rms->src[GGML_SCHED_SCRATCH_SRC] == nullptr && !ggml_cuda_hc_bf16_down(cuda_ctx, cgraph, i + 2, mul, k)) {
+        return false;
     }
     const ggml_tensor * mm = k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr;
     if (!mm || mm->op != GGML_OP_MUL_MAT || mm->ne[1] <= 8 || mm->src[0]->ne[1] != 4 || ggml_get_op_params_i32(mm, 3) != GGML_PREC_DEFAULT ||
@@ -9126,7 +9352,8 @@ static bool ggml_cuda_hc_res16_planned(const ggml_backend_cuda_context * cuda_ct
     };
     const ggml_tensor * post = cgraph->nodes[i + 3], * mul = cgraph->nodes[i + 5];
     if (post->ne[1] != 4 || post->ne[2] <= 256 || post->type != GGML_TYPE_F32 || !ggml_is_contiguous(post) || post->view_src ||
-            (post->flags & GGML_TENSOR_FLAG_OUTPUT) || cgraph->nodes[i + 4]->src[GGML_SCHED_SCRATCH_SRC] == nullptr) {
+            (post->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            (cgraph->nodes[i + 4]->src[GGML_SCHED_SCRATCH_SRC] == nullptr && !ggml_cuda_hc_bf16_down(cuda_ctx, cgraph, i + 6, mul, k))) {
         return no("its shape, an output or no scratch", post);
     }
     const auto reads = [](const ggml_tensor * n, const ggml_tensor * t) {
@@ -9305,9 +9532,11 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
                 }
             }
             if (node->op == GGML_OP_MUL_MAT) {
-                if (ggml_cuda_hc_gate_unwritten(cuda_ctx, cgraph, i) != nullptr) {
+                if (const ggml_tensor * pre = ggml_cuda_hc_gate_unwritten(cuda_ctx, cgraph, i)) {
                     node->flags |= GGML_TENSOR_FLAG_ELIDED;
-                    need = GGML_PAD((size_t) node->src[1]->ne[0] * (size_t) node->src[1]->ne[1] * sizeof(uint16_t), 256);
+                    // lo as FP16 when the kernel reads it so, else none (2 MiB a layer never written at 4096 tokens)
+                    const size_t lo16 = ggml_cuda_hc_upmix_scratch_size(node, pre);
+                    need = lo16 > 0 ? GGML_PAD(lo16, 256) : 0;
                     for (int k = 0; k < GGML_CUDA_MMQ_SCRATCH_KEY; k++) {
                         key[k] = 0;
                     }
@@ -9323,15 +9552,34 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
                 key[k] = 0;
             }
             key[0] = -(int64_t) (intptr_t) node;
+        } else if (node->op == GGML_OP_QSA_DECODE && node->src[GGML_SCHED_SCRATCH_SRC] == nullptr) {
+            ggml_cuda_set_device(cuda_ctx->device);
+            need = ggml_cuda_qsa_decode_scratch_size(*cuda_ctx, node);
+            for (int k = 0; k < GGML_CUDA_MMQ_SCRATCH_KEY; k++) {
+                key[k] = 0;
+            }
+            key[0] = -(int64_t) (intptr_t) node;
         } else if (node->op == GGML_OP_TOP_K && node->src[GGML_SCHED_SCRATCH_SRC] == nullptr) {
             need = ggml_cuda_top_k_scratch_size(node);
             for (int k = 0; k < GGML_CUDA_MMQ_SCRATCH_KEY; k++) {
                 key[k] = 0;
             }
             key[0] = -(int64_t) (intptr_t) node;
+        } else if (node->op == GGML_OP_LIGHTNING_INDEXER && node->src[GGML_SCHED_SCRATCH_SRC] == nullptr &&
+                   ggml_cuda_lightning_indexer_scratch_size(node) > 0) {
+            // the fused top-k's candidates: its own, as the delta rule's below
+            need = ggml_cuda_lightning_indexer_scratch_size(node);
+            for (int k = 0; k < GGML_CUDA_MMQ_SCRATCH_KEY; k++) {
+                key[k] = 0;
+            }
+            key[0] = -(int64_t) (intptr_t) node;
+            if (!group.empty()) {
+                params->add_scratch(params->user_data, &node, 1, need);
+                continue;
+            }
         } else if (node->op == GGML_OP_GATED_DELTA_NET && node->src[GGML_SCHED_SCRATCH_SRC] == nullptr &&
                    ggml_cuda_gdn_wmma_usable(node)) {
-            need = ggml_cuda_gdn_wmma_scratch_size(node->src[2]->ne[2]);
+            need = ggml_cuda_gdn_wmma_scratch_size(node->src[2]->ne[2], node->src[2]->ne[1]);
             for (int k = 0; k < GGML_CUDA_MMQ_SCRATCH_KEY; k++) {
                 key[k] = 0;
             }

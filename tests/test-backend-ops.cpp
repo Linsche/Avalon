@@ -4956,7 +4956,7 @@ struct test_qwen4_hc_norm_inject : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_lo;
     const int64_t n_tokens;
-    const ggml_type itype;   // Q8_0 or F32 inject weights
+    const ggml_type itype;   // Q8_0, BF16 or F32 inject weights
     ggml_tensor * xn_node     = nullptr;
     ggml_tensor * inject_node = nullptr;
     ggml_tensor * lo_node     = nullptr;
@@ -4994,7 +4994,7 @@ struct test_qwen4_hc_post_norm_inject : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_lo;
     const int64_t n_tokens;
-    const ggml_type itype;   // Q8_0 or F32 inject weights
+    const ggml_type itype;   // Q8_0, BF16 or F32 inject weights
     ggml_tensor * post_node   = nullptr;
     ggml_tensor * xn_node     = nullptr;
     ggml_tensor * inject_node = nullptr;
@@ -10869,9 +10869,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const bool pos; // the mask from positions (ggml_lightning_indexer_pos)
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, pos);
     }
 
     double max_nmse_err() override {
@@ -10883,8 +10884,9 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16,
+            bool pos = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pos(pos) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -10899,11 +10901,19 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(w);
         ggml_set_name(w, "w");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
-        ggml_set_param(m);
-        ggml_set_name(m, "m");
-
-        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * out;
+        if (pos) {
+            ggml_tensor * cp = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+            ggml_set_name(cp, "cell_pos");
+            ggml_tensor * tp = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nb);
+            ggml_set_name(tp, "tok_pos");
+            out = ggml_lightning_indexer_pos(ctx, q, k, w, cp, tp);
+        } else {
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+            ggml_set_param(m);
+            ggml_set_name(m, "m");
+            out = ggml_lightning_indexer(ctx, q, k, w, m);
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -10913,6 +10923,14 @@ struct test_lightning_indexer : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "cell_pos") == 0 || strcmp(t->name, "tok_pos") == 0) {
+                // positions in [0, kv) (some empty cells, -1): blocks past a token masked, about half
+                const bool cells = strcmp(t->name, "cell_pos") == 0;
+                std::vector<int32_t> v(ggml_nelements(t));
+                for (auto & x : v) {
+                    x = cells && rand() % 7 == 0 ? -1 : (int32_t) (rand() % kv);
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -11832,6 +11850,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_hc_post_norm_inject(2560, 320, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_norm_inject(2560, 320, n_tokens, GGML_TYPE_F32));
         test_cases.emplace_back(new test_qwen4_hc_post_norm_inject(2560, 320, n_tokens, GGML_TYPE_F32));
+        // Q8_0 (stock), BF16 (the Avalon GGUFs) and F32 (Unsloth's) at Qwen4-35B-A3B's n_embd 2048: the block of 512
+        for (ggml_type itype : { GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F32 }) {
+            test_cases.emplace_back(new test_qwen4_hc_norm_inject(2048, 256, n_tokens, itype));
+            test_cases.emplace_back(new test_qwen4_hc_post_norm_inject(2048, 256, n_tokens, itype));
+        }
     }
     // transposed windows of a padded matrix (qwen4exp's PLE conv at a prompt batch: 9 columns of history)
     test_cases.emplace_back(new test_cont_window_t(37, 70, 9, 3));
@@ -14110,6 +14133,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 333, 8, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(150016, 512, 4, 333, 8, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(262144, 2048, 4, 2048, 8, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 8.0f));
+    // a q8_0 V (the MTP draft's cache, -ctvd q8_0) gathered as it is, as the q4_0 one above
+    test_cases.emplace_back(new test_qsa_select_tiles(65536, 512, 4, 67, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_qsa_select_tiles(65536, 512, 4, 200, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2));
+    test_cases.emplace_back(new test_qsa_select_tiles(150016, 512, 4, 333, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
+    test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 333, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
+    test_cases.emplace_back(new test_qsa_select_tiles(262144, 2048, 4, 2048, 16, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true, 8.0f));
+    test_cases.emplace_back(new test_qsa_select_tiles(150016, 512, 4, 333, 8, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
+    test_cases.emplace_back(new test_qsa_select_tiles(150016, 512, 4, 333, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2, true));
     // a list per query (LLAMA_QSA_TILE_COLS=1): its 12 heads on the 16 columns of (256, 256, 1, 16)
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 333, 1, true, true, GGML_TYPE_F16, GGML_TYPE_F16, 2));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 333, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
@@ -14497,6 +14528,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : { 129, 257, 513, 2048, 2049, 4500 }) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3));
     }
+    // Qwen4-35B-A3B's shape (16 key heads, 32 value heads)
+    for (int64_t n : { 129, 191, 257, 2048, 4500 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 2));
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 127, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  64, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  33, 1, 1, false, true));
@@ -14548,6 +14583,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (auto [kv, bs] : { std::pair{100, 100}, std::pair{1500, 100}, std::pair{2051, 65}, std::pair{1024, 64} }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K));
+        }
+    }
+
+    // the mask from positions (qwen4exp's pools): the matrix-core, tile and vector kernels, partial passes
+    for (auto [kv, bs] : { std::pair{100, 100}, std::pair{1500, 100}, std::pair{2051, 65}, std::pair{1024, 64},
+                           std::pair{2051, 512}, std::pair{256, 1}, std::pair{2051, 3}, std::pair{1027, 9} }) {
+        for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K, true));
         }
     }
 
@@ -15147,6 +15190,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen3.8's shape, a prompt batch of 2048 and of 9536 tokens (the chunked kernels on RDNA3 and CUDA)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2048, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 9536, 1, 3));
+    // Qwen4-35B-A3B's shape, a prompt batch of 8192 tokens
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 8192, 1, 2));
     // Small model configs (fewer heads = less GPU occupancy for autoregressive)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 64, 1));   // 4h PP-64
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 256, 1));  // 4h PP-256
@@ -15156,6 +15201,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // 4 heads on a slice of a prompt batch
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 4096, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 32768, 4096, 1, 1, GGML_TYPE_F32, true));
+    // qwen4exp at 256k: 65536 blocks, a slice of 1024 queries
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 65536, 1024, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 65536, 1024, 1, 1, GGML_TYPE_F32, true));
 
     // lightning_indexer
     for (int kv : { 256, 4096, 65536 }) {
