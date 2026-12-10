@@ -10,6 +10,8 @@
 #                          (SDMA read pointer 4 bytes before the ring's end) and the library aborts the process
 #                          (stl_vector.h assertion) under the MoE cache's many SDMA copies. Changed, that case
 #                          returns 0. Found in hsa-rocr 7.2.4 (2 places), 10.1 and 10.2 (3 places).
+#                          The same fix in source: scripts/rocr-pendingbytes.patch (rocm-systems develop) and
+#                          scripts/rocr-pendingbytes-rocm-7.2.4.patch, for a ROCr built from source.
 #   librocsolver.so.0      a stub: hipBLAS links rocSOLVER, Avalon never calls it, and with
 #                          HIP_ENABLE_DEFERRED_LOADING=0 the ROCm 10.x library aborts at start.
 #                          ROCSOLVER_STUB=0 skips it.
@@ -34,7 +36,8 @@ HSA="$ROCM_PATH/lib/libhsa-runtime64.so.1"
 [ -e "$HSA" ] || die "$HSA not found (set ROCM_PATH)"
 HSA="$(readlink -f "$HSA")"
 
-python3 - "$HSA" "$OUT/libhsa-runtime64.so.1" <<'EOF'
+# not fatal: without the copy, the rocSOLVER stub below is still made
+if ! python3 - "$HSA" "$OUT/libhsa-runtime64.so.1" <<'EOF'
 import os, sys
 src, dst = sys.argv[1], sys.argv[2]
 data = bytearray(open(src, 'rb').read())
@@ -62,6 +65,9 @@ os.chmod(tmp, 0o755)
 os.replace(tmp, dst)   # a running process keeps the old file
 print('rocr-fix: %s -> %s, %d places (file offsets %s)' % (src, dst, len(hits), ', '.join(hex(h + 4) for h in hits)))
 EOF
+then
+    echo "rocr-fix: no ROCr copy made, going on with the rocSOLVER stub" >&2
+fi
 
 # --- rocSOLVER stub ---------------------------------------------------------------------------------------------
 if [ "${ROCSOLVER_STUB:-1}" != 0 ]; then

@@ -1,0 +1,31 @@
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h
+index df2b72a..d14d96b 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h
+@@ -566,6 +566,9 @@ template <bool useGCR, bool scopeFields> class BlitSdma : public BlitSdmaBase {
+ 
+     void resize(size_t size) { data_.resize(convert(size)); }
+ 
++    // false for a byte index in the ring's last 7 bytes: convert() rounds it up to one slot past the end
++    bool contains(uint32_t index) { return convert(index) < data_.size(); }
++
+     void fill(uint32_t start, uint32_t stop, uint64_t value) {
+       for (uint32_t i = convert(start); i < convert(stop); i++) {
+         data_[i] = value;
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp
+index 3abc716..d4ce66e 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp
+@@ -3386,7 +3386,11 @@ template <bool useGCR, bool scopeFields> uint64_t BlitSdma<useGCR, scopeFields>:
+   uint64_t hw_read_index = *queue_rptr_;
+ 
+   if (commit == hw_read_index) return 0;
+-  return bytes_queued_ - bytes_written_[WrapIntoRing(hw_read_index)];
++  // The read pointer can stop in the padding at the ring's end (seen 4 bytes before it on gfx1030 under many
++  // copies). bytes_written_ has no slot there: report nothing pending instead of indexing past its end.
++  const uint32_t wrapped = WrapIntoRing(hw_read_index);
++  if (!bytes_written_.contains(wrapped)) return 0;
++  return bytes_queued_ - bytes_written_[wrapped];
+ }
+ 
+ template class BlitSdma<false, false>;  // BlitSdmaV4
