@@ -5,6 +5,7 @@
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/moe-cache.cuh"
+#include "ggml-cuda/dflash2.cuh"
 #include "../ggml-backend-moe-cache.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -326,6 +327,36 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // against 20.43 / 20.36 ms a pass)
     const char * sx = getenv("GGML_CUDA_MOE_SHEXP_STREAM");
     const char * hw_queues = sx && atoi(sx) != 0 ? "3" : "7";
+#ifndef _WIN32
+    // RDNA2 (gfx103x) opens 3 compute queues past the cap instead of 1: an RX 6700 XT (gfx1031, ROCm 7.13) reached 9 at load
+    // and 10 after the first long prompt under the cap of 7, the runlist oversubscribed and requests hung (1 of 6 cycles);
+    // a cap of 5 kept it at 8 queues, nothing hung, prefill and generation faster (Avalon#102). The GPUs read once from KFD's
+    // topology, before the HIP runtime starts: a cap of 5 as soon as one of them is gfx103x
+    if (!(sx && atoi(sx) != 0)) {
+        for (int node = 0; node < 64; node++) {
+            char path[96];
+            snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%d/properties", node);
+            FILE * f = fopen(path, "r");
+            if (!f) {
+                break;
+            }
+            char key[64];
+            unsigned long long value = 0;
+            bool rdna2 = false;
+            while (fscanf(f, "%63s %llu", key, &value) == 2) {
+                if (strcmp(key, "gfx_target_version") == 0) {
+                    rdna2 = value >= 100300 && value < 100400;
+                    break;
+                }
+            }
+            fclose(f);
+            if (rdna2) {
+                hw_queues = "5";
+                break;
+            }
+        }
+    }
+#endif
 #ifdef _WIN32
     const auto set_default = [](const char * name, const char * value) {
         if (!getenv(name)) {
@@ -1435,8 +1466,10 @@ struct ggml_backend_cuda_borrowed_buffer_type_context {
 static size_t ggml_backend_cuda_borrowed_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     // the cache lends contiguous runs: ask ggml-alloc for chunks it can serve, the largest piece the device lends now
     // (the bands: all of the slab's free room, a graph's buffer in one chunk; pools apart: 1 GiB at most, see
-    // moe_cache_largest_lend), rounded down to 64 MiB, 256 MiB at least (a single larger tensor keeps a chunk of its
-    // own: ggml-alloc never splits a tensor). GGML_SCHED_BORROW_CHUNK_MB=N: N MiB at most. Chunks of 1 GiB at most
+    // moe_cache_largest_lend), rounded down to 64 MiB, 64 MiB at least (a single larger tensor keeps a chunk of its
+    // own: ggml-alloc never splits a tensor). It was 256 MiB at least: on a card whose pools lend 173 MiB at most
+    // (RTX 3060 Ti, Qwen4-35B-A3B) every chunk went to cudaMalloc, 255 MiB a prompt ubatch, 768 MiB at the reserve.
+    // GGML_SCHED_BORROW_CHUNK_MB=N: N MiB at most. Chunks of 1 GiB at most
     // with the bands lost up to 400 MiB to placement (tensors of 200 - 670 MiB at a 9536-token ubatch)
     static const size_t max_chunk = [] () -> size_t {
         const char * text = getenv("GGML_SCHED_BORROW_CHUNK_MB");
@@ -1447,7 +1480,7 @@ static size_t ggml_backend_cuda_borrowed_buffer_type_get_max_size(ggml_backend_b
     const size_t lend = ggml_moe_cache.largest_lend ? ggml_moe_cache.largest_lend(ctx->session, ctx->backend) : 0;
     if (lend > 0) {
         const size_t mib64 = (size_t) 64 << 20;
-        return std::min(max_chunk, std::max<size_t>((size_t) 256 << 20, lend / mib64 * mib64));
+        return std::min(max_chunk, std::max<size_t>(mib64, lend / mib64 * mib64));
     }
     return std::min(max_chunk, (size_t) 1 << 30);
 }
@@ -4657,7 +4690,7 @@ static bool ggml_cuda_match_conv_cached(const ggml_cgraph * cgraph, int ci, ggml
     }
     int nodes[32] = { ci };
     int n_nodes = 1;
-    int outs[8];
+    int outs[GGML_CUDA_SSM_CONV_CACHED_MAX_SLOTS + 1];   // a copy per slot, and the conv (or its SiLU)
     int n_outs = 0;
     m = {};
     for (int k = ci + 1; k < cgraph->n_nodes && n_nodes < 30; k++) {
@@ -8402,6 +8435,9 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
         }
         if (!r.pooled) {
             if (!sync) {
+                // a hosted MoE block launched outside a capture may still wait for its mailbox: served here first,
+                // a plain device wait would never end (4 slots, a prompt's last ubatch with other slots decoding)
+                (void) ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, cuda_ctx->device);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 sync = true;
             }
@@ -11588,6 +11624,26 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_host_rows_task") == 0) {
         return (void *)ggml_cuda_host_rows_task;
+    }
+    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round)
+    {
+        static const struct { const char * n; void * f; } df2[] = {
+            { "ggml_backend_cuda_dflash2_init",           (void *) ggml_backend_cuda_dflash2_init },
+            { "ggml_backend_cuda_dflash2_free",           (void *) ggml_backend_cuda_dflash2_free },
+            { "ggml_backend_cuda_dflash2_taps",           (void *) ggml_backend_cuda_dflash2_taps },
+            { "ggml_backend_cuda_dflash2_mask_token",     (void *) ggml_backend_cuda_dflash2_mask_token },
+            { "ggml_backend_cuda_dflash2_reset",          (void *) ggml_backend_cuda_dflash2_reset },
+            { "ggml_backend_cuda_dflash2_set_max_drafts", (void *) ggml_backend_cuda_dflash2_set_max_drafts },
+            { "ggml_backend_cuda_dflash2_context_host",   (void *) ggml_backend_cuda_dflash2_context_host },
+            { "ggml_backend_cuda_dflash2_draft",          (void *) ggml_backend_cuda_dflash2_draft },
+            { "ggml_backend_cuda_dflash2_debug_top",      (void *) ggml_backend_cuda_dflash2_debug_top },
+            { "ggml_backend_cuda_dflash2_debug_rows",     (void *) ggml_backend_cuda_dflash2_debug_rows },
+        };
+        for (const auto & e : df2) {
+            if (strcmp(name, e.n) == 0) {
+                return e.f;
+            }
+        }
     }
     return nullptr;
 }

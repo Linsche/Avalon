@@ -156,3 +156,6 @@ AGENTS.local.md
 
 # runtime fixes made by scripts/rocr-fix.sh
 /rocr-fix/
+
+# MTP draft vocabularies (token lists, data/draft-vocab/README.md)
+!/data/draft-vocab/*.bin
