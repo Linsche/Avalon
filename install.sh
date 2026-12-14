@@ -13,7 +13,9 @@
 # check), JOBS (build jobs, default nproc), AVALON_TUNE=1 (write the kernel memory settings, sudo), AVALON_DRAFT_VOCAB
 # (the MTP draft's vocabulary, data/draft-vocab: auto, en-fr, cjk, latin, fr, cyrillic, arabic, en or full; asked in a terminal,
 # auto otherwise; also read by the launcher at each start), SKIP_LANGFIX=1 (Qwen4: not the language-fix LoRA, an option of
-# the launcher, AVALON_LANGFIX).
+# the launcher, AVALON_LANGFIX), AVALON_HC_BF16=1 (Qwen4: the hyper-connection FFN weights in BF16, the published
+# model's before Dec 14, in place of Q8_0), AVALON_HRX=1 (AMD's experimental HRX runtime in place of ROCm's, preloaded by the launcher;
+# AVALON_HRX=0 at start goes back to ROCm's).
 set -euo pipefail
 
 REPO_URL=https://github.com/freriadoc/Avalon
@@ -66,12 +68,22 @@ case "$AVALON_MODEL" in
         HF_REPO=freriadoc/Qwen4-35B-A3B-Avalon-GGUF
         MODEL_GIB=39; DISK_GIB=44
         MAIN_GGUF=Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf
+        # the hyper-connection FFN weights (hc_ffn_*, 120 tensors, all in shards 1 and 2) in Q8_0 by default, as on the
+        # attention side (#148, bilboquet and valantur: decode step -2.4 to -4.8 % on an RX 6800 XT, generation +3 to
+        # +5.7 % on an RX 7800 XT, step -1.5 % on an RX 7900 XT; KL to BF16 +0.0027 on 23k positions); AVALON_HC_BF16=1
+        # takes the BF16 ones, hc-bf16/ in the repository (shards 1 and 2; shard 3, shared, through a link)
+        HC_BF16_FILES="hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf hc-bf16/Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
         # ggml-org's Q8_0 MTP head (its BF16 one aborts at load) without its embeddings and LM head (the target's, the LM
-        # head cut to the draft vocabulary at load), in the model's repository; a draft of 2 tokens: Avalon's default (a
-        # variable length up to 4) is ~10 % slower with this head
+        # head cut to the draft vocabulary at load), in the model's repository; Avalon's default draft (a variable length
+        # up to 4): faster than a fixed 2 tokens on code and reasoning since the draft vocabulary and HRX (#162)
         MTP_REPO=; MTP_GGUF=MTP/mtp-Qwen4-35B-A3B-shared-Q8_0.gguf
-        SKIP_FILES=
-        SPEC="--spec-type draft-mtp --spec-draft-n-max 2 -ubd 1024"
+        if [ "${AVALON_HC_BF16:-0}" = 1 ]; then
+            SKIP_FILES="Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf Qwen4-35B-A3B-Avalon-IQ4K-00002-of-00003.gguf"
+            MAIN_GGUF=hc-bf16/$MAIN_GGUF
+        else
+            SKIP_FILES=$HC_BF16_FILES
+        fi
+        SPEC="--spec-type draft-mtp --spec-draft-n-max 4 -ubd 1024"
         # the cache takes experts of 256 KiB and more (Qwen4's down projections are ~0.7 MiB): the measured setting
         ENVS="export GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=\${GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB:-256}"
         # the vision projector: the Avalon GGUF has none; ggml-org's Q8_0 works with it as it is and takes 0.6 GB of RAM
@@ -167,21 +179,23 @@ case "$rocm_ver" in
     *)   fail "ROCm $rocm_ver found; Avalon is tested with ROCm 10.2.0 and 7.2.4" ;;
 esac
 
-# GPU: RDNA3 (gfx1100 measured; gfx1101 / gfx1102 should work) or RDNA4 (gfx1200 / gfx1201: reported working by a user,
-# a Radeon AI PRO R9700, not measured here); APUs and older generations are refused
+# GPU: RDNA3 (gfx1100 measured; gfx1101 / gfx1102 should work), RDNA4 (gfx1200 / gfx1201: reported working by a user,
+# a Radeon AI PRO R9700, not measured here) or RDNA2 (gfx1030: reported working by users, RX 6800 XT, not measured here;
+# gfx1031 / gfx1032 should work); APUs and older generations are refused
 if [ -z "${AMDGPU_TARGETS:-}" ]; then
     gfx=$("$ROCM/bin/rocminfo" 2>/dev/null | grep -oE '\bgfx[0-9a-f]+\b' | sort -u | tr '\n' ' ' || true)
-    for g in gfx1100 gfx1101 gfx1102 gfx1201 gfx1200; do
+    for g in gfx1100 gfx1101 gfx1102 gfx1201 gfx1200 gfx1030 gfx1031 gfx1032; do
         case " $gfx " in *" $g "*) AMDGPU_TARGETS=$g; break ;; esac
     done
     if [ -z "${AMDGPU_TARGETS:-}" ]; then
-        fail "no RDNA3 / RDNA4 discrete GPU found (rocminfo reports: ${gfx:-nothing}). Avalon's kernels target gfx1100 - gfx1102 and gfx1200 / gfx1201"
+        fail "no RDNA2 / RDNA3 / RDNA4 discrete GPU found (rocminfo reports: ${gfx:-nothing}). Avalon's kernels target gfx1100 - gfx1102, gfx1200 / gfx1201 and gfx1030 - gfx1032"
         AMDGPU_TARGETS=${gfx%% *}
     fi
 fi
 case "$AMDGPU_TARGETS" in
     gfx1100)         echo "GPU $AMDGPU_TARGETS (RX 7900 XT / XTX: the measured target)" ;;
     gfx1200|gfx1201) warn "GPU $AMDGPU_TARGETS (RDNA4): reported working by a user (R9700), not measured here; some prompt kernels are RDNA3-only" ;;
+    gfx1030|gfx1031|gfx1032) warn "GPU $AMDGPU_TARGETS (RDNA2): reported working by users (RX 6800 XT), not measured here; some prompt kernels are RDNA3-only" ;;
     *)               warn "GPU $AMDGPU_TARGETS: should work, not measured (Avalon is tuned on a gfx1100)" ;;
 esac
 
@@ -311,6 +325,17 @@ print(f"  {name} OK")
 EOF
     }
 
+    # the BF16 hyper-connection shards (AVALON_HC_BF16=1) load with the shared shard 3 from their own directory
+    if [ "$AVALON_MODEL" = qwen4 ] && [ "${AVALON_HC_BF16:-0}" = 1 ]; then
+        ln -sf ../Qwen4-35B-A3B-Avalon-IQ4K-00003-of-00003.gguf "$MODEL_DIR/hc-bf16/"
+        echo "hyper-connection FFN weights: BF16 (hc-bf16/)"
+    fi
+    for f in $SKIP_FILES; do
+        case "$f" in *IQ4K-0000[12]-of-00003.gguf)
+            [ -f "$MODEL_DIR/$f" ] && warn "$MODEL_DIR/$f is no longer used (the other hyper-connection variant): delete it to free ~11 GB" ;;
+        esac
+    done
+
     if [ -n "$MTP_REPO" ]; then
         say "Downloading the MTP draft head ($MTP_REPO, $MTP_GGUF)"
         get_one "$MTP_REPO" "$MTP_GGUF"
@@ -325,6 +350,30 @@ EOF
         say "Downloading the language-fix LoRA ($LORA_REPO, $LORA, used with AVALON_LANGFIX=1; SKIP_LANGFIX=1 skips it)"
         get_one "$LORA_REPO" "$LORA"
     fi
+fi
+
+# ---------------------------------------------------------------------------------------------------------------------
+# HRX (optional, AVALON_HRX=1): AMD's experimental HIP runtime (github.com/ROCm/hrx-system, Apache 2.0 with LLVM exceptions,
+# licenses/LICENSE-hrx; not an official ROCm component) in place of ROCm's libamdhip64.so.7, preloaded by the launcher. Our
+# build of the branch avalon-1213 of github.com/freriadoc/hrx-system (the prompt ring's copies on the SDMA engine, one GPU
+# queue at start), made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 13 Dec.: Qwen3.8 MTP generation step -7.4 %,
+# Qwen4-35B-A3B -11 %, prompt equal. Measured on a gfx1100 only. The DFlash2 GPU drafter (LLAMA_DFLASH_PACK) is off under it
+HRX_TAG=hrx-avalon-1213
+HRX_SHA256=eb68267d2f32e2430efddbaf618796f9f52bda0f708b475eea9b594c4008806b
+HRX_LIB=${XDG_DATA_HOME:-$HOME/.local/share}/avalon/hrx/$HRX_TAG/libamdhip64.so.7
+HRX_DEFAULT=0
+if [ "${AVALON_HRX:-0}" = 1 ]; then
+    say "Downloading the HRX runtime ($REPO_URL/releases/tag/$HRX_TAG)"
+    mkdir -p "$(dirname "$HRX_LIB")"
+    if curl -fsSL -o "$HRX_LIB.part" "$REPO_URL/releases/download/$HRX_TAG/libamdhip64.so.7" &&
+            echo "$HRX_SHA256  $HRX_LIB.part" | sha256sum -c --quiet -; then
+        mv "$HRX_LIB.part" "$HRX_LIB"
+        HRX_DEFAULT=1
+    else
+        rm -f "$HRX_LIB.part"
+        fail "HRX: the download or its SHA-256 check failed; the launcher keeps ROCm's runtime"
+    fi
+    [ "$AMDGPU_TARGETS" = gfx1100 ] || warn "HRX is measured on a gfx1100 only (GPU $AMDGPU_TARGETS)"
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -377,6 +426,8 @@ cat <<EOF
 # Extra arguments go to llama-server (e.g. -c 65536 for a smaller context).
 # AVALON_DRAFT_VOCAB=auto|en-fr|cjk|latin|fr|cyrillic|arabic|en|full: the MTP draft's vocabulary (installed: $AVALON_DRAFT_VOCAB)
 $LANGFIX_DOC
+# AVALON_HRX=1|0: AMD's experimental HRX runtime in place of ROCm's (installed: $HRX_DEFAULT; the installer with AVALON_HRX=1
+# downloads it)
 EOF
 declare -f draft_vocab_script draft_vocab_auto
 cat <<EOF
@@ -395,6 +446,11 @@ VISION=()
 $VISION_LINE
 LANGFIX=()
 $LANGFIX_LINES
+if [ "\${AVALON_HRX:-$HRX_DEFAULT}" = 1 ]; then
+    [ -f "$HRX_LIB" ] || { echo "AVALON_HRX=1: no $HRX_LIB (run the installer with AVALON_HRX=1)" >&2; exit 1; }
+    export LD_PRELOAD="$HRX_LIB\${LD_PRELOAD:+:\$LD_PRELOAD}"
+    echo "runtime: HRX ($HRX_LIB)" >&2
+fi
 # the server in a scope that never swaps (no root): the kernel leaves the experts and the GPU's host buffers in place
 # and takes the page cache and other programs' idle memory instead; without systemd, started as it is
 RUN=()

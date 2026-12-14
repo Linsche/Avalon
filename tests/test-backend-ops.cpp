@@ -4806,6 +4806,36 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// qwen4exp hyper-connection read: the gate product (W_up lo) and its gated mix, one kernel in ggml-cuda (hc-mix.cu,
+// ggml_cuda_hc_upmix_match) for a prompt batch
+struct test_hc_upmix : public test_case {
+    const ggml_type type_w;
+    const int64_t n_embd, K, n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "HC_UPMIX"; }
+    std::string vars() override { return VARS_TO_STR4(type_w, n_embd, K, n_tokens); }
+    bool run_whole_graph() override { return true; }
+    // the kernel stages lo as FP16 (the CPU quantizes it to q8_1 for a Q8_0 weight): ~1.1e-5
+    double max_nmse_err() override { return 5e-5; }
+
+    test_hc_upmix(ggml_type type_w = GGML_TYPE_BF16, int64_t n_embd = 2048, int64_t K = 256, int64_t n_tokens = 512)
+        : type_w(type_w), n_embd(n_embd), K(K), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * xn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_set_name(xn, "xn");
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+        ggml_set_name(lo, "lo");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, K, 4*n_embd);
+        ggml_set_name(w, "w");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, xn, ggml_reshape_3d(ctx, gate, n_embd, 4, n_tokens), 0.25f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // qwen4exp hyper-connection boundary, the three node runs fused by ggml-cuda (qwen4-hc.cu)
 // for small batches; each run is checked against the unfused CPU ops on its real outputs
 struct test_qwen4_hc_combine_norm : public test_dsv4_hc {
@@ -11846,6 +11876,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
+    // the gate + mix kernel past 4096 work items of its capped grid (8192 tokens at n_embd 2048)
+    for (ggml_type t : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        for (int64_t T : {512, 8192, 8320, 9216}) {
+            test_cases.emplace_back(new test_hc_upmix(t, 2048, 256, T));
+        }
+    }
     for (int64_t n_tokens : { 9, 64, 300 }) {
         test_cases.emplace_back(new test_qwen4_hc_norm_inject(2560, 320, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_post_norm_inject(2560, 320, n_tokens));
@@ -14179,6 +14215,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 2, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 3, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 7, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
+    // a list per query at 8 heads a KV head (Qwen4-35B-A3B): k_qattn_f16 by pairs of queries on RDNA3 from
+    // GGML_CUDA_QATTN_PAIR queries (512; 1: every call), odd counts leave a pair's second query out
+    for (int64_t n_t : { 1, 3, 37, 333, 601 }) {
+        test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, n_t, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    }
+    test_cases.emplace_back(new test_qsa_select_tiles(150016, 512, 4, 333, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(65536, 512, 4, 601, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, false, 1.0f, 0.0f, 0, 8));
+    test_cases.emplace_back(new test_qsa_select_tiles(262144, 512, 4, 600, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 8.0f, 0.0f, 0, 8));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 9, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 13, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 17, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
@@ -14409,6 +14453,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // the down by ggml_mul_mat_id_sum (by groups: its summed variant, each token's first product stored)
         test_cases.emplace_back(new test_moe_block(t, GGML_TYPE_IQ4_NL, 64, 8, 256, 512, 256, true));
         test_cases.emplace_back(new test_moe_block(t, GGML_TYPE_IQ4_NL, 512, 10, 256, 640, 1024, true));
+    }
+    // the summed down of every MMQ type (ggml_cuda_mmq_summed_type)
+    for (ggml_type d : {GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+                        GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                        GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
+                        GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_K, GGML_TYPE_IQ3_KS, GGML_TYPE_IQ4_K, GGML_TYPE_IQ5_K,
+                        GGML_TYPE_IQ6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}) {
+        test_cases.emplace_back(new test_moe_block(GGML_TYPE_Q4_0, d, 64, 8, 256, 512, 256, true));
     }
     // the FP16 products of the block on the RDNA3 matrix cores (GGML_CUDA_MOE_F16=1 with GGML_CUDA_MOE_GROUPED=G): every
     // type they decode, at the sizes they are written for, the down plain and summed

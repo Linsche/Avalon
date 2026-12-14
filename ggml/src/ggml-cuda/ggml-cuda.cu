@@ -105,8 +105,63 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
+
+// HRX is the one libamdhip64 exporting hipHRXSetDeviceEventSink
+bool ggml_cuda_runtime_is_hrx() {
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    static const bool hrx = dlsym(RTLD_DEFAULT, "hipHRXSetDeviceEventSink") != nullptr;
+    return hrx;
+#else
+    return false;
+#endif
+}
+
+cudaError_t ggml_cuda_stream_create_copy(cudaStream_t * stream, unsigned int flags, bool * transfer, bool own_queue) {
+    if (transfer) {
+        *transfer = false;
+    }
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    static const bool off = getenv("GGML_CUDA_HRX_SDMA") && atoi(getenv("GGML_CUDA_HRX_SDMA")) == 0;
+    typedef hipError_t (*transfer_fn)(hipStream_t *, unsigned int);
+    static const transfer_fn create_transfer = ggml_cuda_runtime_is_hrx() && !off ?
+        (transfer_fn) dlsym(RTLD_DEFAULT, "hipHRXStreamCreateTransfer") : nullptr;
+    if (create_transfer && create_transfer(stream, flags) == hipSuccess) {
+        if (transfer) {
+            *transfer = true;
+        }
+        static std::once_flag noted;
+        std::call_once(noted, [] { GGML_LOG_INFO("%s: HRX runtime: copy streams on an SDMA queue\n", __func__); });
+        return cudaSuccess;
+    }
+    (void) cudaGetLastError();
+#endif
+    return ggml_cuda_stream_create(stream, flags, 0, own_queue);
+}
+
+cudaError_t ggml_cuda_stream_create(cudaStream_t * stream, unsigned int flags, int priority, bool own_queue) {
+    // GGML_CUDA_HRX_ALL_QUEUES=1: every stream on a queue of its own (9 queues or more here: GPU busy while idle)
+    static const bool all = getenv("GGML_CUDA_HRX_ALL_QUEUES") && atoi(getenv("GGML_CUDA_HRX_ALL_QUEUES")) != 0;
+    if (priority == 0 && (own_queue || all) && ggml_cuda_runtime_is_hrx()) {
+        int least = 0, greatest = 0;
+        if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess && greatest != 0) {
+            static std::once_flag noted;
+            std::call_once(noted, [greatest] {
+                GGML_LOG_INFO("%s: HRX runtime: %s at priority %d, on a hardware queue of its own "
+                              "(ROCm/hrx-system#2968)\n", __func__, all ? "every stream" : "the compute and ring streams",
+                              greatest);
+            });
+            priority = greatest;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return priority != 0 ? cudaStreamCreateWithPriority(stream, flags, priority) : cudaStreamCreateWithFlags(stream, flags);
+}
 
 #define GGML_LOG_WARN_ONCE(str) \
     { static std::once_flag warn_flag; std::call_once(warn_flag, []() { GGML_LOG_WARN(str); }); }
@@ -1093,7 +1148,7 @@ static cudaStream_t ggml_cuda_once_stream(int device) {
     static cudaStream_t st[GGML_CUDA_MAX_DEVICES] = {};
     ggml_cuda_set_device(device);
     cudaStream_t & s = st[device];
-    if (!s && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+    if (!s && ggml_cuda_stream_create(&s, cudaStreamNonBlocking) != cudaSuccess) {
         (void) cudaGetLastError();
         s = nullptr;
     }
@@ -1284,7 +1339,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
             const auto hop_copy = [&](int device, bool to_host, void * d, const void * s) -> bool {
                 ggml_cuda_set_device(device);
                 cudaStream_t & st = hop[device];
-                if (!st && hipStreamCreate(&st) != hipSuccess) {
+                if (!st && ggml_cuda_stream_create(&st, hipStreamDefault) != hipSuccess) {
                     (void) cudaGetLastError();
                     st = nullptr;
                 }
@@ -3267,6 +3322,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[2]  = dst_slice.ne[1] * dst_slice.nb[1];
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
+        // MMQ reads its operands from dst (ggml_cuda_mmq_scratch_size): an expert's slice under MMQ's batch limit while
+        // the node's tokens are over it (Volta: cuBLAS from 64 tokens, #158) dereferenced a null src[0]
+        dst_slice.op     = GGML_OP_MUL_MAT;
+        dst_slice.src[0] = &src0_slice;
+        dst_slice.src[1] = &src1_slice;
 
         ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
         CUDA_CHECK(cudaGetLastError());
@@ -3856,7 +3916,7 @@ bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, siz
                 return false;
             }
         }
-        if (hipStreamCreate(&b.stream) != hipSuccess ||
+        if (ggml_cuda_stream_create(&b.stream, hipStreamDefault) != hipSuccess ||
             cudaEventCreateWithFlags(&b.entry, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
             for (int i = 0; i < ggml_cuda_host_bounce_slots; ++i) {
@@ -5889,7 +5949,11 @@ static int ggml_cuda_hc_upmix_match(const ggml_backend_cuda_context * cuda_ctx, 
     const char * a0 = (const char *) pre->data, * a1 = a0 + ggml_nbytes(pre);
     const char * b0 = (const char *) xn->data,  * b1 = b0 + ggml_cuda_nbytes_own(xn);
     const char * c0 = (const char *) lo->data,  * c1 = c0 + ggml_nbytes(lo);
-    return ggml_can_fuse_subgraph_ext(cgraph, nodes, n, ops, &k, 1) && !(a0 < b1 && b0 < a1) && !(a0 < c1 && c0 < a1) ? k : -1;
+    // the weight too: a copy of a weight left on the host (-ngl 0, the product offloaded) is a split input, dead for
+    // ggml-alloc after the product, and the mix may take its memory (ggml_cuda_add_mmq_scratch keeps it alive)
+    const char * d0 = (const char *) node->src[0]->data, * d1 = d0 + ggml_nbytes(node->src[0]);
+    return ggml_can_fuse_subgraph_ext(cgraph, nodes, n, ops, &k, 1) && !(a0 < b1 && b0 < a1) && !(a0 < c1 && c0 < a1) &&
+           !(a0 < d1 && d0 < a1) ? k : -1;
 }
 
 // the normalized streams of a hyper-connection read (mul, [n_embd, hc, T]) not written at all (GGML_CUDA_HC_XN_LAZY=0:
@@ -9672,11 +9736,33 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
         cuda_ctx->mmq_carry_scratch = nullptr;
     }
     // the scratch of an unwritten hc gate is read by the kernel while it writes the mix: alive until the mix
+    // so is the gate's weight when it is not a resident weight: the copy of a weight left on the host (-ngl 0 or --fit
+    // keeping layers on the CPU, the product offloaded) is a split input that ggml-alloc frees after the product, and the
+    // mix was placed over it (#70: Qwen4-35B-A3B, -ngl 0, a ubatch of 9 212 tokens, the answer '3333...')
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_ELIDED) && node->src[GGML_SCHED_SCRATCH_SRC] != nullptr) {
+        if (node->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        if ((node->flags & GGML_TENSOR_FLAG_ELIDED) && node->src[GGML_SCHED_SCRATCH_SRC] != nullptr) {
             if (ggml_tensor * pre = ggml_cuda_hc_gate_unwritten(cuda_ctx, cgraph, i)) {
                 params->add_alloc_dep(params->user_data, node->src[GGML_SCHED_SCRATCH_SRC], pre);
+            }
+        }
+        // and so is lo when no node of this graph writes it (the down computed on the CPU, or in an earlier split): an input
+        // of the split, dead after the product too (the run-time test refused the kernel at the last layer, and the gate
+        // was computed after all outside the compute buffer)
+        if (ggml_tensor * pre = ggml_cuda_hc_gate_planned(cuda_ctx, cgraph, i)) {
+            ggml_tensor * w = node->src[0], * lo = node->src[1];
+            if (!(w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+                params->add_alloc_dep(params->user_data, w, pre);
+            }
+            bool lo_in = false;
+            for (int j = i - 1; !lo_in && j >= 0; j--) {
+                lo_in = cgraph->nodes[j] == (lo->view_src ? lo->view_src : lo);
+            }
+            if (!lo_in) {
+                params->add_alloc_dep(params->user_data, lo, pre);
             }
         }
     }
@@ -11625,8 +11711,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_host_rows_task") == 0) {
         return (void *)ggml_cuda_host_rows_task;
     }
-    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round)
-    {
+    // the DFlash2 drafter on the GPU (dflash2.cu, Strata's round); none under the HRX runtime: its drafts there have nothing
+    // to do with the target's (13 Dec., 7900 XT, Qwen4-35B-A3B: acceptance 0, the first draft never the ggml drafter's, 0.1
+    // of the top-16 in common, with or without its graph, the taps through the host or coherent mapped memory; cause not
+    // found). Without these entry points LLAMA_DFLASH_PACK is ignored and the ggml drafter runs on the card
+    if (!ggml_cuda_runtime_is_hrx()) {
         static const struct { const char * n; void * f; } df2[] = {
             { "ggml_backend_cuda_dflash2_init",           (void *) ggml_backend_cuda_dflash2_init },
             { "ggml_backend_cuda_dflash2_free",           (void *) ggml_backend_cuda_dflash2_free },

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -113,6 +114,7 @@ struct llama_memory_stage_pair : public llama_memory_i {
 
     void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override { own->get_lendable_kv(out); }
     void set_kv_lent_from(uint32_t rows) override { own->set_kv_lent_from(rows); }
+    void write_taken_kv_rows() override { own->write_taken_kv_rows(); }
     void sync_device(ggml_backend_sched_t sched) override { own->sync_device(sched); }
 
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
@@ -2119,6 +2121,17 @@ void llama_context::kv_lent_from_update() {
     }
 }
 
+// every KV tail lent to a MoE expert cache session goes back to the KV before a state restore writes into it. In a
+// pipeline the first stage owns a second session (its own scheduler, its own lent tail), and
+// llama_memory_stage_pair::state_read writes its KV too: without this the restore tramples live expert entries,
+// and the next ubatch's take evacuates the trampled bytes as experts and zeroes the restored rows
+void llama_context::kv_release_all() {
+    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    if (stage_first && stage_first->sched) {
+        ggml_backend_sched_moe_cache_kv_set_rows(stage_first->sched.get(), INT64_MAX / 2);
+    }
+}
+
 // DIAGNOSTIC (LLAMA_UBATCH_TIMING=1): the host's phases of each ubatch of more than 1024 tokens (memory, graph build,
 // allocation, inputs, KV lending, launch, the wait for the GPU and the outputs' extraction after it), in ms
 static bool llama_ubatch_timing() {
@@ -2228,6 +2241,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (mctx && mctx->get_kv_rows() > 0) {
         kv_lent_from_update();
         ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), (int64_t) mctx->get_kv_rows() + std::max<int64_t>(0, kv_rows_ahead));
+        if (memory) {
+            memory->write_taken_kv_rows();
+        }
     }
     if (ut) { ut_t[5] = ggml_time_us(); }
 
@@ -5275,7 +5291,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
     // the restored cells may sit anywhere in the KV cache: the whole of it taken back from the MoE expert cache first
     // (the next ubatch gives back what it does not read)
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);
+    kv_release_all();
 
     // read model info
     {
@@ -5309,7 +5325,16 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ggml_backend_sched_moe_cache_kv_set_rows(sched.get(), INT64_MAX / 2);   // see state_read_data
+    // a partial restoration of a hybrid memory reads the recurrent state only (llama_memory_hybrid::state_read): it writes
+    // no cell of the KV cache, whose rows lent to the MoE expert cache stay lent (a server restores a checkpoint this
+    // way before every request: ~2 000 entries moved and ~2 100 evicted each time, 34 ms, with a context of 409 600
+    // cells of which 90 000 in use). LLAMA_STATE_PARTIAL_KEEP_LENT=0: taken back as for a full restoration
+    static const bool keep_lent = !getenv("LLAMA_STATE_PARTIAL_KEEP_LENT") || atoi(getenv("LLAMA_STATE_PARTIAL_KEEP_LENT")) != 0;
+    const bool recr_only = keep_lent && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 &&
+                           dynamic_cast<llama_memory_hybrid *>(memory.get()) != nullptr;
+    if (!recr_only) {
+        kv_release_all();   // see state_read_data
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
