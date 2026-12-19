@@ -496,3 +496,142 @@ void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor
     }
 #undef HC_POST_NORM_LAUNCH
 }
+
+// hc_post with its comb (static weights or per token), then the hc_pre of the new streams by read weights, the
+// rms_norm of that sum and its MUL by [n_embd] weights, in one pass (NemoChonk's hyper-connections: a block's update
+// written into the streams, the next block's input read from them). A block per token, a float4 per thread; the
+// streams are written once and not read back. The sums in the order of the separate kernels
+template <int block_size>
+static __global__ void dsv4_hc_post_pre_norm_f32(
+        const float * x, const float * residual, const float * post, const float * comb, const float * prew,
+        const float * w_norm, float * dst, float * out, block_q8_1 * q8,
+        int n_embd4, int hc, int n_tokens,
+        int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t sc0, int64_t sc1, int64_t sc2,
+        int64_t sw0, int64_t sw1, int64_t sd1, int64_t sd2, int64_t so1, float eps) {
+    const int tid = threadIdx.x;
+    const int ncols = 4*n_embd4;
+    extern __shared__ float s_sum[];
+
+    for (int it = blockIdx.y; it < n_tokens; it += gridDim.y) {
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < n_embd4) {
+            const float4 xv = ((const float4 *) (x + it*sx1))[tid];
+            float4 r[DSV4_HC_POST_MAX];
+            for (int isrc = 0; isrc < hc; ++isrc) {
+                r[isrc] = ((const float4 *) (residual + isrc*sr1 + it*sr2))[tid];
+            }
+            for (int idst = 0; idst < hc; ++idst) {
+                const float p = post[idst*sp0 + it*sp1];
+                float4 y = make_float4(xv.x*p, xv.y*p, xv.z*p, xv.w*p);
+                for (int isrc = 0; isrc < hc; ++isrc) {
+                    const float c = comb[idst*sc0 + isrc*sc1 + it*sc2];
+                    y.x += r[isrc].x*c; y.y += r[isrc].y*c; y.z += r[isrc].z*c; y.w += r[isrc].w*c;
+                }
+                ((float4 *) (dst + idst*sd1 + it*sd2))[tid] = y;
+                const float w = prew[idst*sw0 + it*sw1];
+                s.x += y.x*w; s.y += y.y*w; s.z += y.z*w; s.w += y.w*w;
+            }
+        }
+        float tmp = s.x*s.x + s.y*s.y + s.z*s.z + s.w*s.w;
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+        const float scale = rsqrtf(tmp / ncols + eps);
+        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < n_embd4) {
+            const float4 m = ((const float4 *) w_norm)[tid];
+            o = make_float4(scale*s.x*m.x, scale*s.y*m.y, scale*s.z*m.z, scale*s.w*m.w);
+            ((float4 *) (out + it*so1))[tid] = o;
+        }
+        if (q8) {
+            // the q8_1 blocks of the output as quantize_q8_1 writes them, for the product after it (8 threads a block of
+            // 32 values; rows of n_embd, a multiple of MATRIX_ROW_PADDING: no padding blocks)
+            float amax = fmaxf(fmaxf(fabsf(o.x), fabsf(o.y)), fmaxf(fabsf(o.z), fabsf(o.w)));
+            float sum  = o.x + o.y + o.z + o.w;
+            amax = warp_reduce_max<8>(amax);
+            sum  = warp_reduce_sum<8>(sum);
+            if (tid < n_embd4) {
+                const float d = amax / 127.0f;
+                const int64_t i_cont = (int64_t) it*ncols + 4*tid;
+                block_q8_1 & b = q8[i_cont / QK8_1];
+                const int iqs = i_cont % QK8_1;
+                b.qs[iqs + 0] = amax == 0.0f ? 0 : roundf(o.x / d);
+                b.qs[iqs + 1] = amax == 0.0f ? 0 : roundf(o.y / d);
+                b.qs[iqs + 2] = amax == 0.0f ? 0 : roundf(o.z / d);
+                b.qs[iqs + 3] = amax == 0.0f ? 0 : roundf(o.w / d);
+                if (iqs == 0) {
+                    b.ds = make_half2(d, sum);
+                }
+            }
+        }
+        if constexpr (block_size > WARP_SIZE) {
+            __syncthreads();   // s_sum is reused by the next token's reduction
+        }
+    }
+}
+
+bool ggml_cuda_dsv4_hc_post_pre_norm_supported(const ggml_tensor * post_node, const ggml_tensor * pre_node,
+        const ggml_tensor * rms, const ggml_tensor * mul) {
+    const ggml_tensor * x        = post_node->src[0];
+    const ggml_tensor * residual = post_node->src[1];
+    const ggml_tensor * post     = post_node->src[2];
+    const ggml_tensor * comb     = post_node->src[3];
+    const ggml_tensor * prew     = pre_node->src[1];
+    const ggml_tensor * w_norm   = mul->src[1];
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = residual->ne[1];
+    if (!comb || n_embd % 4 != 0 || n_embd/4 > 1024 || hc > DSV4_HC_POST_MAX || ggml_get_op_params_i32(pre_node, 1) != 0 ||
+            ggml_get_op_params_f32(pre_node, 0) != 1.0f) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, residual, post, comb, prew, w_norm, (const ggml_tensor *) post_node,
+                                   (const ggml_tensor *) mul }) {
+        if (t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    // the streams and the outputs as rows of float4 (16-byte aligned), the norm weights one row of n_embd
+    const auto rows16 = [](const ggml_tensor * t) {
+        return t->nb[0] == sizeof(float) && (uintptr_t) t->data % 16 == 0 && t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0;
+    };
+    return pre_node->src[0] == post_node && rms->src[0] == pre_node && mul->src[0] == rms &&
+           ggml_nelements(w_norm) == n_embd && ggml_is_contiguous(w_norm) && (uintptr_t) w_norm->data % 16 == 0 &&
+           rows16(x) && rows16(residual) && rows16(post_node) && rows16(mul) && ggml_are_same_shape(post_node, residual) &&
+           mul->ne[0] == n_embd && mul->ne[1] == x->ne[1] && rms->ne[0] == n_embd;
+}
+
+void ggml_cuda_op_dsv4_hc_post_pre_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post_node,
+        const ggml_tensor * pre_node, const ggml_tensor * rms, ggml_tensor * mul, block_q8_1 * q8) {
+    const ggml_tensor * x        = post_node->src[0];
+    const ggml_tensor * residual = post_node->src[1];
+    const ggml_tensor * post     = post_node->src[2];
+    const ggml_tensor * comb     = post_node->src[3];
+    const ggml_tensor * prew     = pre_node->src[1];
+    const ggml_tensor * w_norm   = mul->src[1];
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    const int64_t n_embd4  = x->ne[0] / 4;
+    const int64_t hc       = residual->ne[1];
+    const int64_t n_tokens = residual->ne[2];
+    GGML_ASSERT(!q8 || (x->ne[0] % MATRIX_ROW_PADDING == 0 && ggml_is_contiguous(mul)));
+    const dim3 grid_dims(1, (unsigned) std::min<int64_t>(n_tokens, UINT16_MAX), 1);
+    const int64_t f = sizeof(float);
+#define HC_PPN_LAUNCH(BLOCK_SIZE) \
+    dsv4_hc_post_pre_norm_f32<BLOCK_SIZE><<<grid_dims, BLOCK_SIZE, (BLOCK_SIZE) > WARP_SIZE ? 32 * sizeof(float) : 0, ctx.stream()>>>( \
+        (const float *) x->data, (const float *) residual->data, (const float *) post->data, (const float *) comb->data, \
+        (const float *) prew->data, (const float *) w_norm->data, (float *) post_node->data, (float *) mul->data, q8, \
+        (int) n_embd4, (int) hc, (int) n_tokens, x->nb[1]/f, residual->nb[1]/f, residual->nb[2]/f, post->nb[0]/f, post->nb[1]/f, \
+        comb->nb[0]/f, comb->nb[1]/f, comb->nb[2]/f, prew->nb[0]/f, prew->nb[1]/f, post_node->nb[1]/f, post_node->nb[2]/f, \
+        mul->nb[1]/f, eps)
+    if (n_embd4 <= 32) {
+        HC_PPN_LAUNCH(32);
+    } else if (n_embd4 <= 128) {
+        HC_PPN_LAUNCH(128);
+    } else if (n_embd4 <= 256) {
+        HC_PPN_LAUNCH(256);
+    } else if (n_embd4 <= 512) {
+        HC_PPN_LAUNCH(512);
+    } else {
+        HC_PPN_LAUNCH(1024);
+    }
+#undef HC_PPN_LAUNCH
+    CUDA_CHECK(cudaGetLastError());
+}

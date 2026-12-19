@@ -5087,6 +5087,71 @@ static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct
     }
 }
 
+// ggml_moe_cache.cpu_experts_relu_sqr: experts without a gate (up / relu^2 / down) by a small graph, as the graph path of
+// ggml_cpu_moe_experts; a(x) = relu(limit * tanh(x / limit))^2, relu(x)^2 at limit 0 (llm_graph_context's relu clamp)
+static void ggml_cpu_moe_experts_relu_sqr(const struct ggml_tensor * up_w, const struct ggml_tensor * down_w, float limit,
+                                          const float * act, const void * act_q8, const int32_t * experts, int k,
+                                          int n_tokens, float * out, int n_threads) {
+    const int n = k * n_tokens;
+    static _Thread_local void * mem = NULL;
+    static _Thread_local size_t mem_size = 0;
+    static _Thread_local uint8_t * work = NULL;
+    static _Thread_local size_t work_size = 0;
+
+    const int64_t n_embd = up_w->ne[0];
+    const int64_t n_ff   = up_w->ne[1];
+    // tensors and graph metadata; data: the activations, the ids, up to 6 intermediate [n_ff, n] results (up, scale,
+    // tanh, scale, relu, sqr) and the output
+    const size_t need = 16*ggml_tensor_overhead() + ggml_graph_overhead_custom(16, false) +
+        (size_t) n_embd * n_tokens * sizeof(float) + (size_t) n * sizeof(int32_t) +
+        (size_t) (6*n_ff + n_embd) * n * sizeof(float) + 16*GGML_MEM_ALIGN;
+    if (mem_size < need) {
+        free(mem);
+        mem = malloc(need);
+        mem_size = mem ? need : 0;
+        if (!mem) {
+            return;
+        }
+    }
+    struct ggml_init_params params = { mem_size, mem, false };
+    struct ggml_context * ctx = ggml_init(params);
+
+    struct ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+    struct ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, n_tokens);
+    if (act) {
+        memcpy(a->data, act, (size_t) n_embd * n_tokens * sizeof(float));
+    } else {
+        GGML_ASSERT(act_q8);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(act_q8, (float *) a->data, n_embd * n_tokens);
+    }
+    memcpy(ids->data, experts, (size_t) n * sizeof(int32_t));
+
+    struct ggml_tensor * h = ggml_mul_mat_id(ctx, (struct ggml_tensor *) up_w, a, ids);
+    if (limit > 0.0f) {
+        h = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, h, 1.0f/limit)), limit);
+    }
+    h = ggml_sqr(ctx, ggml_relu(ctx, h));
+    struct ggml_tensor * d = ggml_mul_mat_id(ctx, (struct ggml_tensor *) down_w, h, ids);
+
+    struct ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
+    ggml_build_forward_expand(gf, d);
+
+    struct ggml_cplan cplan = ggml_graph_plan(gf, n_threads, NULL);
+    if (cplan.work_size > work_size) {
+        free(work);
+        work = malloc(cplan.work_size);
+        work_size = work ? cplan.work_size : 0;
+    }
+    if (cplan.work_size > 0 && !work) {
+        ggml_free(ctx);
+        return;
+    }
+    cplan.work_data = work;
+    ggml_graph_compute(gf, &cplan);
+    memcpy(out, d->data, (size_t) n_embd * n * sizeof(float));
+    ggml_free(ctx);
+}
+
 void ggml_cpu_init(void) {
     // needed to initialize ggml_time
     {
@@ -5171,6 +5236,7 @@ void ggml_cpu_init(void) {
         }
 
         ggml_moe_cache.cpu_experts = ggml_cpu_moe_experts;
+        ggml_moe_cache.cpu_experts_relu_sqr = ggml_cpu_moe_experts_relu_sqr;
         ggml_moe_cache.cpu_team_passive = ggml_cpu_moe_team_passive;
         ggml_moe_cache.cpu_team_spin = ggml_cpu_moe_team_spin;
 

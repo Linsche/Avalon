@@ -7823,6 +7823,57 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    // NemoChonk's hyper-connections: hc_post with a comb (a block's update into the streams), the hc_pre of its result
+    // (the next block's read), RMS_NORM and the MUL by the norm weights -> one kernel (views of the weights between them
+    // skipped). GGML_CUDA_HC_POST_PRE_NORM=0: separate kernels
+    if (node->op == GGML_OP_DSV4_HC_POST && node->src[3] && !(node->flags & GGML_TENSOR_FLAG_HALF)) {
+        static const bool ppn_on = !getenv("GGML_CUDA_HC_POST_PRE_NORM") || atoi(getenv("GGML_CUDA_HC_POST_PRE_NORM")) != 0;
+        int idx[4] = { i, -1, -1, -1 };
+        int n = 1;
+        for (int k = i + 1; k < cgraph->n_nodes && n < 4; k++) {
+            if (ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                continue;
+            }
+            idx[n++] = k;
+        }
+        if (ppn_on && n == 4) {
+            ggml_tensor * pre = cgraph->nodes[idx[1]];
+            ggml_tensor * rms = cgraph->nodes[idx[2]];
+            ggml_tensor * mul = cgraph->nodes[idx[3]];
+            const enum ggml_op ops[4] = { GGML_OP_DSV4_HC_POST, GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+            const int outputs[2] = { idx[0], idx[3] };
+            const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+                const char * a0 = (const char *) a->data, * a1 = a0 + ggml_cuda_nbytes_own(a);
+                const char * b0 = (const char *) b->data, * b1 = b0 + ggml_cuda_nbytes_own(b);
+                return a0 < b1 && b0 < a1;
+            };
+            if (pre->op == GGML_OP_DSV4_HC_PRE && rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL &&
+                    !(mul->flags & GGML_TENSOR_FLAG_HALF) &&
+                    ggml_cuda_dsv4_hc_post_pre_norm_supported(node, pre, rms, mul) &&
+                    ggml_can_fuse_subgraph_ext(cgraph, idx, 4, ops, outputs, 2) &&
+                    // the normalized output is written after the block's reads: it may take the place of nothing they
+                    // read but the update itself (the same position of each row)
+                    !overlaps(mul, node) && !overlaps(mul, node->src[1]) && !overlaps(mul, node->src[2]) &&
+                    !overlaps(mul, node->src[3]) && !overlaps(mul, pre->src[1]) && !overlaps(mul, mul->src[1]) &&
+                    (!overlaps(mul, node->src[0]) || mul->data == node->src[0]->data) &&
+                    !overlaps(node, node->src[0]) && !overlaps(node, node->src[2]) && !overlaps(node, node->src[3]) &&
+                    !overlaps(node, pre->src[1]) &&
+                    // the streams in place of the residual: each thread reads its values before writing them
+                    (!overlaps(node, node->src[1]) || (node->data == node->src[1]->data && ggml_are_same_stride(node, node->src[1])))) {
+                // its q8_1 for the product that reads it next (no quantization kernel there)
+                block_q8_1 * q8 = mul->ne[0] % MATRIX_ROW_PADDING == 0 ?
+                    (block_q8_1 *) ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, idx[3]) : nullptr;
+                ggml_cuda_op_dsv4_hc_post_pre_norm(*cuda_ctx, node, pre, rms, mul, q8);
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    GGML_LOG_INFO("%s: hc_post + hc_pre + rms_norm + mul in one kernel (%s .. %s)\n", __func__, node->name, mul->name);
+                }
+                return idx[3] - i;
+            }
+        }
+    }
+
     // hc_combine, then the next half's grouped norm of its result (qwen4exp's prompt batches; the small ones fuse the
     // norm into their own hc kernels): the gated hc_post, RMS_NORM and the MUL by the norm weights in one kernel
     // With the next half's inject product right after (MUL_MAT [n_embd*hc] -> 4 by Q8_0 weights, views in between) the
@@ -7944,6 +7995,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    // a relu clamp and the square after it (NemoChonk's FFN): SCALE, TANH, SCALE, RELU, SQR -> one kernel, which
+    // writes the q8_1 of its result for the quantized product after it too
+    // GGML_CUDA_RELU_CLAMP_SQR=0: separate kernels
+    static const bool rcs_on = !getenv("GGML_CUDA_RELU_CLAMP_SQR") || atoi(getenv("GGML_CUDA_RELU_CLAMP_SQR")) != 0;
+    if (rcs_on && node->op == GGML_OP_SCALE && i + 4 < cgraph->n_nodes &&
+            ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
+        ggml_tensor * relu = cgraph->nodes[i + 3];
+        ggml_tensor * sqr  = cgraph->nodes[i + 4];
+        const enum ggml_op ops[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+        const int out_idx = i + 4;
+        if (relu->op == GGML_OP_UNARY && ggml_get_unary_op(relu) == GGML_UNARY_OP_RELU && relu->src[0] == cgraph->nodes[i + 2] &&
+                sqr->op == GGML_OP_SQR && sqr->src[0] == relu && sqr->type == GGML_TYPE_F32 && ggml_is_contiguous(sqr) &&
+                !(sqr->flags & GGML_TENSOR_FLAG_HALF) && ggml_can_fuse_subgraph(cgraph, i, 5, ops, &out_idx, 1)) {
+            void * q8 = sqr->ne[0] % MATRIX_ROW_PADDING == 0 ? ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, i + 4) : nullptr;
+            ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 2], sqr, q8);
+            return 4;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {

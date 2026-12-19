@@ -15,3 +15,10 @@ bool ggml_cuda_dsv4_hc_post_norm_supported(const ggml_tensor * post_node, const 
 void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post_node,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, const ggml_tensor * rms_norm,
         ggml_tensor * mul, const ggml_cuda_img img = ggml_cuda_img());
+
+// hc_post with a comb, the hc_pre (not gated, scale 1) of its result, rms_norm of that and the MUL by [n_embd] weights,
+// in one kernel (NemoChonk); the outputs are post_node's and mul's (the hc_pre and rms_norm results are not written)
+bool ggml_cuda_dsv4_hc_post_pre_norm_supported(const ggml_tensor * post_node, const ggml_tensor * pre_node,
+        const ggml_tensor * rms, const ggml_tensor * mul);
+void ggml_cuda_op_dsv4_hc_post_pre_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post_node,
+        const ggml_tensor * pre_node, const ggml_tensor * rms, ggml_tensor * mul, block_q8_1 * q8 = nullptr);

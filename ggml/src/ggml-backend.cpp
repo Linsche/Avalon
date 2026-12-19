@@ -1595,6 +1595,33 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
                t->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
     };
     for (int i = 0; i + 3 < graph->n_nodes; i++) {
+        // a block without a gate (up / relu^2 / down, ggml_moe_relu_sqr_block): hosted within the hosted path's limits
+        // (no ring: its experts are not packed), the cache's key its up tensor (ggml-cuda's ggml_cuda_moe_hosted_block)
+        const int rs_down = ggml_moe_cache.cpu_experts_relu_sqr ? ggml_moe_relu_sqr_block(graph, i, nullptr) : -1;
+        if (rs_down > 0) {
+            const struct ggml_tensor * up   = graph->nodes[i];
+            const struct ggml_tensor * down = graph->nodes[rs_down];
+            const struct ggml_tensor * ids  = down->src[2];
+            sched->moe_prompt_graph |= ids && ids->ne[1] >= 128;
+            const bool in_limits = ids && ids->ne[0] * ids->ne[1] <= max_rows && ids->ne[1] <= 1024;
+            if (in_limits && host_weights(up) && host_weights(down) && up->src[2] == ids &&
+                    (!ggml_moe_cache.hosts ||
+                     ggml_moe_cache.hosts(sched->moe_cache_session, up->src[0]->data, up->src[0]->data, down->src[0]->data))) {
+                candidates.push_back({ nullptr, up, down, ids->ne[0] * ids->ne[1], ids->ne[1], false });
+                double rate = 0.0, fixed_us = 0.0, row_us = 0.0;
+                if (!fixed_rows && ggml_moe_cache.hosted_cost &&
+                    ggml_moe_cache.hosted_cost(sched->moe_cache_session, &rate, &fixed_us, &row_us) && rate > 0.0 && row_us > 0.0) {
+                    const double copy_us = (double) (copy_bytes(up->src[0]) + copy_bytes(down->src[0])) / rate;
+                    const int64_t cross = std::max<int64_t>(0, (int64_t) ((copy_us - fixed_us) / row_us));
+                    row_us_seen = row_us;
+                    fixed_us_seen = fixed_us;
+                    cross_min = std::min(cross_min, cross);
+                    cross_max = std::max(cross_max, cross);
+                }
+            }
+            i = rs_down;
+            continue;
+        }
         const struct ggml_tensor * glu  = graph->nodes[i + 2];
         const struct ggml_tensor * down = graph->nodes[i + 3];
         if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || down->src[1] != glu) {
@@ -1657,7 +1684,9 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
     // (12 Nov.; seen on an RX 6800 XT too, #46)
     for (const auto & c : candidates) {
         if (c.rows <= limit || c.ring) {
-            sched->moe_hosted->insert(c.gate);
+            if (c.gate) {
+                sched->moe_hosted->insert(c.gate);
+            }
             sched->moe_hosted->insert(c.up);
             sched->moe_hosted->insert(c.down);
             if (c.rows > limit) {

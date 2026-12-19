@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <limits.h>
+#include <math.h>
+#include <string.h>
 
 // Admission floor, consistent in fit, context setup, and the provider.
 static inline size_t ggml_moe_cache_effective_min_expert_bytes(
@@ -21,6 +23,54 @@ static inline size_t ggml_moe_cache_max_pool_slots(int wtype, size_t expert_size
     size_t slots = SIZE_MAX / expert_size;
     if (slots > INT_MAX) slots = INT_MAX;
     return slots;
+}
+
+// A MoE block without a gate: up (MUL_MAT_ID at node i), its activation relu(x)^2 or relu(limit * tanh(x / limit))^2
+// (llm_graph_context's relu clamp: SCALE 1/limit, TANH, SCALE limit, RELU, SQR), each node reading the one before it,
+// then down (MUL_MAT_ID reading the last). Returns the index of down, -1 if the nodes after i are not that; *limit: 0
+// or the clamp's limit.
+static inline int ggml_moe_relu_sqr_block(const struct ggml_cgraph * graph, int i, float * limit) {
+    const int n = ggml_graph_n_nodes((struct ggml_cgraph *) graph);
+    struct ggml_tensor * up = ggml_graph_node((struct ggml_cgraph *) graph, i);
+    if (up->op != GGML_OP_MUL_MAT_ID) {
+        return -1;
+    }
+    float lim = 0.0f;
+    int j = i + 1;
+    const struct ggml_tensor * prev = up;
+    if (j + 4 < n) {
+        const struct ggml_tensor * s0 = ggml_graph_node((struct ggml_cgraph *) graph, j);
+        const struct ggml_tensor * th = ggml_graph_node((struct ggml_cgraph *) graph, j + 1);
+        const struct ggml_tensor * s1 = ggml_graph_node((struct ggml_cgraph *) graph, j + 2);
+        if (s0->op == GGML_OP_SCALE && s0->src[0] == prev && th->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(th) == GGML_UNARY_OP_TANH && th->src[0] == s0 && s1->op == GGML_OP_SCALE &&
+                s1->src[0] == th) {
+            float p0[2], p1[2];
+            memcpy(p0, s0->op_params, sizeof(p0));
+            memcpy(p1, s1->op_params, sizeof(p1));
+            if (p1[0] <= 0.0f || p0[1] != 0.0f || p1[1] != 0.0f || fabsf(p0[0] * p1[0] - 1.0f) > 1e-6f) {
+                return -1;
+            }
+            lim = p1[0];
+            prev = s1;
+            j += 3;
+        }
+    }
+    if (j + 2 >= n) {
+        return -1;
+    }
+    const struct ggml_tensor * relu = ggml_graph_node((struct ggml_cgraph *) graph, j);
+    const struct ggml_tensor * sqr  = ggml_graph_node((struct ggml_cgraph *) graph, j + 1);
+    const struct ggml_tensor * down = ggml_graph_node((struct ggml_cgraph *) graph, j + 2);
+    if (relu->op != GGML_OP_UNARY || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU || relu->src[0] != prev ||
+            sqr->op != GGML_OP_SQR || sqr->src[0] != relu || down->op != GGML_OP_MUL_MAT_ID || down->src[1] != sqr ||
+            down->src[2] != up->src[2]) {
+        return -1;
+    }
+    if (limit) {
+        *limit = lim;
+    }
+    return j + 2;
 }
 
 #ifdef __cplusplus
@@ -297,6 +347,11 @@ struct ggml_moe_cache_api {
                         const struct ggml_tensor * down_w, const float * act, const void * act_q8,
                         const int32_t * experts, const void * const * src, int k, int n_tokens, float * out,
                         int n_threads);
+    // the same for experts without a gate: out = down(a(up)) with a(x) = relu(limit * tanh(x / limit))^2, relu(x)^2 at
+    // limit 0 (NemoChonk's routed experts). No arena sources: the weights are read from the tensors
+    void (*cpu_experts_relu_sqr)(const struct ggml_tensor * up_w, const struct ggml_tensor * down_w, float limit,
+                                 const float * act, const void * act_q8, const int32_t * experts, int k, int n_tokens,
+                                 float * out, int n_threads);
     // the calling thread's OpenMP team waits without spinning after a parallel region (LLVM / Intel OpenMP; nothing
     // elsewhere): for a thread that computes CPU experts now and then beside the one that computes most of them. Its
     // workers otherwise spin for KMP_BLOCKTIME (200 ms) after each call, on the cores of the other team

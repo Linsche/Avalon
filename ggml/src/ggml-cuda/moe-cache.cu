@@ -2680,8 +2680,22 @@ static int moe_cache_pool_of(const moe_cache_device & device, const void * tenso
 
 // the shape of a complete layer (its three tensors seen, one expert count): the existing one, or a new one while the
 // pools are not built; -1 otherwise
-static int moe_cache_shape_for(moe_cache_device & device, const moe_cache_layer & layer) {
+static int moe_cache_shape_for(moe_cache_device & device, moe_cache_layer & layer) {
+    // an expert without a gate (up / relu^2 / down: NemoChonk): its up tensor stands for the gate, with no bytes. The
+    // gate tensor is the key of a layer's entries everywhere; the entry holds no gate part (and no pad for it)
+    if (!layer.tensor[MOE_ROLE_GATE] && layer.tensor[MOE_ROLE_UP] && layer.tensor[MOE_ROLE_DOWN] &&
+            layer.bytes[MOE_ROLE_UP] > 0 && layer.bytes[MOE_ROLE_DOWN] > 0) {
+        layer.tensor[MOE_ROLE_GATE] = layer.tensor[MOE_ROLE_UP];
+        layer.bytes[MOE_ROLE_GATE]  = 0;
+        layer.stride[MOE_ROLE_GATE] = layer.stride[MOE_ROLE_UP];
+        layer.ne0[MOE_ROLE_GATE]    = 0;
+        layer.type[MOE_ROLE_GATE]   = layer.type[MOE_ROLE_UP];
+    }
+    const bool gateless = layer.tensor[MOE_ROLE_GATE] == layer.tensor[MOE_ROLE_UP] && layer.bytes[MOE_ROLE_GATE] == 0;
     for (int r = 0; r < MOE_ROLES; r++) {
+        if (gateless && r == MOE_ROLE_GATE) {
+            continue;
+        }
         if (!layer.tensor[r] || layer.bytes[r] == 0) {
             return -1;
         }
@@ -8169,6 +8183,9 @@ struct moe_hosted_layer {
     int layer_number = -2;           // its layer (moe_cache_device::layer_of), -2 until looked up
     const ggml_tensor * up_w = nullptr;
     const ggml_tensor * down_w = nullptr;
+    // an expert without a gate (gate_w == up_w): up, relu(limit * tanh(x / limit))^2 (plain relu^2 at limit 0), down
+    bool gateless = false;
+    float relu_limit = 0.0f;
     int64_t n_embd = 0;
     int64_t n_ff = 0;
     int n_used = 0;
@@ -11249,7 +11266,8 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         moe_expert_arena * har = nullptr;   // the arena of held
         src.clear();
         held.clear();
-        if (!st->device->arenas.empty()) {
+        // (an expert without a gate: its CPU rows read the tensors, no arena slots)
+        if (!st->device->arenas.empty() && !layer->gateless) {
             moe_cache_device & dev = *st->device;
             const void * key = layer->gate_w->data;
             struct load { int slot; int32_t e; moe_cache_job job; };
@@ -11336,6 +11354,13 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
         const int call_rows = 256;
         for (int j0 = 0; j0 < n_cpu; j0 += call_rows) {
             const int n = std::min(call_rows, n_cpu - j0);
+            if (layer->gateless) {
+                ggml_moe_cache.cpu_experts_relu_sqr(layer->up_w, layer->down_w, layer->relu_limit,
+                                                    moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
+                                                    st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0, 1, n,
+                                                    out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
+                continue;
+            }
             ggml_moe_cache.cpu_experts(layer->gate_w, layer->up_w, layer->down_w,
                                        moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
                                        st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
@@ -11995,7 +12020,7 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
 
 static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_device & device,
                                               const ggml_tensor * gate_w, const ggml_tensor * up_w,
-                                              const ggml_tensor * down_w, int n_used, int & slot) {
+                                              const ggml_tensor * down_w, int n_used, int & slot, float relu_limit = 0.0f) {
     std::unique_lock<std::mutex> lock(st.mu);
     const auto found = st.slot_of.find(gate_w->data);
     if (found != st.slot_of.end()) {
@@ -12006,6 +12031,8 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
     layer->gate_w = gate_w;
     layer->up_w = up_w;
     layer->down_w = down_w;
+    layer->gateless = gate_w == up_w;
+    layer->relu_limit = relu_limit;
     layer->n_embd = gate_w->ne[0];
     layer->n_ff = gate_w->ne[1];
     layer->n_used = n_used;
@@ -12021,7 +12048,7 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
         const moe_cache_pool & pool = *device.pools[layer->pool_index];
         // an expert's bytes (nb[2] is an entry in a packed layer)
         if (pool.role_bytes[MOE_ROLE_UP] != (size_t) (up_w->nb[1]*up_w->ne[1]) ||
-            pool.role_bytes[MOE_ROLE_GATE] != (size_t) (gate_w->nb[1]*gate_w->ne[1]) ||
+            pool.role_bytes[MOE_ROLE_GATE] != (layer->gateless ? 0 : (size_t) (gate_w->nb[1]*gate_w->ne[1])) ||
             pool.role_bytes[MOE_ROLE_DOWN] != (size_t) (down_w->nb[1]*down_w->ne[1])) {
             return nullptr;
         }
@@ -14307,22 +14334,68 @@ static moe_warm_args moe_warm_collect(const ggml_backend_cuda_context & ctx, con
     return w;
 }
 
+// relu(limit * tanh(x / limit))^2 (relu(x)^2 at limit 0), the activation of a MoE block without a gate as the graph's
+// nodes compute it (llm_graph_context's relu clamp), written as the q8_1 for down only (the bytes of
+// quantize_row_q8_1_cuda over rows of n padded to padded): a thread per value, a warp per block of 32
+static __global__ void k_moe_relu_sqr_q8_1(const float * x, block_q8_1 * y, int64_t n, int64_t padded, int rows, float limit) {
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (i0 >= padded || row >= rows) {
+        return;
+    }
+    float v = 0.0f;
+    if (i0 < n) {
+        v = x[(int64_t) row * n + i0];
+        if (limit > 0.0f) {
+            v = limit * tanhf(v / limit);
+        }
+        v = fmaxf(v, 0.0f);
+        v = v * v;
+    }
+    float amax = fabsf(v);
+    float sum = v;
+    amax = warp_reduce_max<QK8_1>(amax);
+    sum  = warp_reduce_sum<QK8_1>(sum);
+    const float d = amax / 127.0f;
+    const int64_t i_cont = (int64_t) row * padded + i0;
+    block_q8_1 & b = y[i_cont / QK8_1];
+    b.qs[i_cont % QK8_1] = amax == 0.0f ? 0 : roundf(v / d);
+    if (i_cont % QK8_1 == 0) {
+        b.ds = make_half2(d, sum);
+    }
+}
+
 int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     if (i + 3 >= cgraph->n_nodes) {
         return -1;
     }
-    ggml_tensor * n0 = cgraph->nodes[i];
-    ggml_tensor * n1 = cgraph->nodes[i + 1];
-    ggml_tensor * glu = cgraph->nodes[i + 2];
-    ggml_tensor * down = cgraph->nodes[i + 3];
-    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
-        n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || down->op != GGML_OP_MUL_MAT_ID) {
-        return -1;
-    }
-    ggml_tensor * gate = glu->src[0];
-    ggml_tensor * up = glu->src[1];
-    if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)) || down->src[1] != glu) {
-        return -1;
+    // a block without a gate (up / relu^2 / down, ggml_moe_relu_sqr_block): gate stands for up (the cache's key, an
+    // entry without a gate part), glu for the activation's last node (relu^2 written there, in place of the swiglu)
+    float relu_limit = 0.0f;
+    const int rs_down = ggml_moe_relu_sqr_block(cgraph, i, &relu_limit);
+    const bool gateless = rs_down > 0;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * up = nullptr;
+    ggml_tensor * glu = nullptr;
+    ggml_tensor * down = nullptr;
+    if (gateless) {
+        gate = up = cgraph->nodes[i];
+        down = cgraph->nodes[rs_down];
+        glu = down->src[1];
+    } else {
+        ggml_tensor * n0 = cgraph->nodes[i];
+        ggml_tensor * n1 = cgraph->nodes[i + 1];
+        glu = cgraph->nodes[i + 2];
+        down = cgraph->nodes[i + 3];
+        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+            n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || down->op != GGML_OP_MUL_MAT_ID) {
+            return -1;
+        }
+        gate = glu->src[0];
+        up = glu->src[1];
+        if (!((gate == n0 && up == n1) || (gate == n1 && up == n0)) || down->src[1] != glu) {
+            return -1;
+        }
     }
     const ggml_tensor * act = gate->src[1];
     const ggml_tensor * ids = gate->src[2];
@@ -14352,11 +14425,12 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         return -1;
     }
     int slot = -1;
-    moe_hosted_layer * layer = moe_hosted_register(*st, *device, gate->src[0], up->src[0], down->src[0], n_used, slot);
+    moe_hosted_layer * layer = moe_hosted_register(*st, *device, gate->src[0], up->src[0], down->src[0], n_used, slot,
+                                                   relu_limit);
     if (!layer) {
         return -1;
     }
-    if (!st->gpu_benched) {
+    if (!st->gpu_benched && !gateless) {
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(ctx.stream(), &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
             moe_split_gpu_bench(st, *device, layer, gate->src[0]->type, down->src[0]->type, ctx.stream());
@@ -14557,6 +14631,15 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         return n_tokens >= 2 && rows <= MOE_GROUP_MAX_ROWS ? (const int32_t *) (plan + 3 * rows) : nullptr;
     };
     const auto up_gate = [&](const uint64_t * plan) {
+        if (gateless) {
+            // up, then relu^2 and the q8_1 of the result for down
+            ggml_cuda_moe_cache_mmv(wtype, q8_act, plan, layer->d_act_ids, (float *) glu->data, n_embd, n_ff, rows, n_tokens,
+                                    stream, groups_of(plan), (int) n_tokens);
+            const dim3 grid((unsigned) ((padded_ff + 255) / 256), (unsigned) rows);
+            k_moe_relu_sqr_q8_1<<<grid, 256, 0, stream>>>((const float *) glu->data, (block_q8_1 *) q8_mid, n_ff, padded_ff,
+                                                          rows, relu_limit);
+            return;
+        }
         if (q8_fused && n_ff % QK8_1 == 0) {
             ggml_cuda_moe_cache_mmv_fused(wtype, q8_act, plan, plan + rows, layer->d_act_ids, (float *) glu->data, n_embd, n_ff,
                                           rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY, stream, q8_mid,
@@ -14571,7 +14654,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     };
     // up / gate and down in one launch when it applies (ggml_cuda_moe_cache_mmv_gu_down; GGML_CUDA_MOE_GU_DOWN=0: two)
     const auto gu_down = [&](const uint64_t * plan) -> bool {
-        return q8_fused && n_ff % QK8_1 == 0 &&
+        return !gateless && q8_fused && n_ff % QK8_1 == 0 &&
                ggml_cuda_moe_cache_mmv_gu_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids, (float *) glu->data,
                                                n_embd, n_ff, rows, n_tokens, q8_mid, padded_ff / QK8_1, st->d_q8_count,
                                                (float *) down->data, groups_of(plan), (int) n_tokens, st->d_chunk_cnt, stream);
@@ -14591,7 +14674,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     ctx.split_wait_captured = true;
 #endif
     // SPLIT: the rows of the expert moved to the GPU, once it arrived; the kernels skip every other row
-    const bool split_on = moe_split_enabled() && n_tokens >= 2;
+    const bool split_on = moe_split_enabled() && n_tokens >= 2 && !gateless;
     if (split_on) {
         ctx.split_wait_queued = true;
         ctx.split_wait_captured = true;
@@ -14651,7 +14734,8 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     CUDA_CHECK(cudaGetLastError());
     // EXPERT SPLIT: every other card's chain for this block: wait for the plan, its rows into the result buffer, its flag
     bool cards = false;
-    if (moe_cache_expert_split() && session.devices.size() > 1 && layer->h_plank && slot >= 0 && slot < MOE_SPLIT_MAX_SLOTS) {
+    if (moe_cache_expert_split() && session.devices.size() > 1 && layer->h_plank && slot >= 0 && slot < MOE_SPLIT_MAX_SLOTS &&
+            !gateless) {
         // a plan's chunk list (written after it by the card's wait kernels), as for the hosting card's kernels
         static const bool card_grouped = !getenv("GGML_MOE_SPLIT_GROUPS") || atoi(getenv("GGML_MOE_SPLIT_GROUPS")) != 0;
         const auto card_groups = [&](const uint64_t * plan) -> const int32_t * {
@@ -14751,7 +14835,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     if (side) {
         ctx.curr_stream_no = 1;
     }
-    return 3;
+    return gateless ? rs_down - i : 3;
 }
 
 void ggml_cuda_moe_hosted_flush(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
