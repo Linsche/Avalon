@@ -28,7 +28,7 @@ RAM, and with less RAM than the experts take (~49 GiB) Avalon reads the missing 
 here is an NVMe SSD, a Kingston FURY Renegade (PCIe 4.0) running at PCIe 3.0, ~3.7 GB/s; a SATA SSD was not measured,
 and with less RAM the speed depends on it. Numbers with less RAM: [The RAM cache of experts](#the-ram-cache-of-experts).
 
-## This fork: RDNA2 (RX 6800) and Qwen4
+## This fork: RDNA2 (RX 6800), Qwen4 and NemoChonk
 
 This is a fork of [freriadoc/Avalon](https://github.com/freriadoc/Avalon), the original, which is merged in regularly;
 everything else in this README describes the original. This fork adds:
@@ -47,6 +47,14 @@ everything else in this README describes the original. This fork adds:
   - the chat template's compact thinking (`<think></think>`) and `reasoning_effort` `off` in the chat parser, and
     Qwen4's template in `models/templates`;
   - the converter's Qwen4 fixes (`conversion/qwen4exp.py`).
+- **NemoChonk-Nano-95B-A7B** ([Unsloth's GGUFs](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF),
+  UD-IQ3_XXS measured): the model itself (hyper-connections with 3 streams, gated delta product layers, latent relu^2
+  MoE with 512 experts), and for it:
+  - the MoE expert cache for experts without a gate (up, relu^2, down);
+  - fused kernels for the hyper-connection post / pre-norm, the clamped relu^2 and the delta product: the gated delta
+    net reads q, the decay and v in place of their padded copies (`GGML_CUDA_GDN_HH=0` turns this off);
+  - its MTP layer (`-md` with the MTP GGUF) works, but is slower on the RX 6800 (verifying a draft misses more experts in
+    the cache), so it is not used below.
 - **`--ple` / `--shard FILE,...`** (from upstream llama.cpp): the model's other GGUF shards given by path, in place of the
   ones found by name. With Unsloth's split files the second shard holds only the per-layer embedding (engram) table, so
   another quantization's table can be used, e.g. the UD-Q5_K_XL model with the Q8_0 table (same speed, ~6 GB more
@@ -66,6 +74,10 @@ Measured on an RX 6800 16 GB, ROCm 10.2, PCIe 4.0, 62 GB RAM, with the MTP draft
 |---|---|---|
 | Qwen4-35B-A3B UD-Q5_K_XL (Unsloth) | 97 – 99 t/s | 1,490 – 1,630 / 70 – 74 t/s |
 | Qwen3.8-Flash-Next UD-IQ3_XXS (Unsloth) | 44 – 60 t/s | ~950 t/s / — |
+| NemoChonk-Nano-95B-A7B UD-IQ3_XXS (Unsloth), no MTP | 52 – 53 t/s | ~900 t/s / ~45 t/s |
+
+NemoChonk was run with `-c 131072 -b 4096 -ub 4096 -fa on -ctk q8_0 -ctv q8_0 --jinja -t 7` and the RDNA2 environment
+below, its long prompt ~9,700 tokens; its expert cache holds ~4,900 of the experts in 12 GB (~84 % hits).
 
 The installer below installs the original. For this fork, follow the RDNA2 setup below.
 
