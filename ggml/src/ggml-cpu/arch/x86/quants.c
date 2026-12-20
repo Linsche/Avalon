@@ -5013,6 +5013,31 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_iq6_k_q8_0_multi_
 #endif
 }
 
+// Q8_0 weights against q8_0 activations (the hosted MoE's Q8 models): nothing to decode, the weight block is read once
+// for all the expert's rows
+static inline __attribute__((always_inline)) void ggml_vec_dot_q8_0_q8_0_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
+#if defined(__AVX2__)
+    const block_q8_0 * GGML_RESTRICT x = vx;
+    const int nb = n / QK8_0;
+    __m256 accumf[8];
+    for (int c = 0; c < nc; c++) accumf[c] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const __m256i qx = _mm256_loadu_si256((const __m256i *) x[i].qs);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        const __m256 xd = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
+        for (int c = 0; c < nc; c++) {
+            const block_q8_0 * y = (const block_q8_0 *) vy[c] + i;
+            const __m256i qy = _mm256_loadu_si256((const __m256i *) y->qs);
+            accumf[c] = _mm256_fmadd_ps(_mm256_mul_ps(xd, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y->d))),
+                                        mul_sum_us8_pairs_float(ax, _mm256_sign_epi8(qy, qx)), accumf[c]);
+        }
+    }
+    for (int c = 0; c < nc; c++) s[c] = hsum_float_8(accumf[c]);
+#else
+    for (int c = 0; c < nc; c++) ggml_vec_dot_q8_0_dequant_generic(GGML_TYPE_Q8_0, n, s + c, vx, vy[c]);
+#endif
+}
+
 // Each column count in a function of its own: the dispatcher is then a jump. With the cases inlined in it, every call
 // (one row of weights) ran the prologue of the largest (stack realigned to 32 bytes, a frame of 0x1c0 - 0x480 bytes,
 // six registers saved), +4 % on an IQ3_XXS expert's gate / up rows.
@@ -5042,6 +5067,7 @@ GGML_MULTI_DISPATCH(iq3_ks)
 GGML_MULTI_DISPATCH(iq4_k)
 GGML_MULTI_DISPATCH(iq5_k)
 GGML_MULTI_DISPATCH(iq6_k)
+GGML_MULTI_DISPATCH(q8_0)
 #undef GGML_MULTI_DISPATCH
 
 // IQ3_KS with the activation rows' block scales as floats (vd) and their scaled sums (vs[c][b] = d_b * sum of the

@@ -4710,6 +4710,7 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
         case GGML_TYPE_IQ4_K:   multi_k = ggml_vec_dot_iq4_k_q8_0_multi;   break;
         case GGML_TYPE_IQ5_K:   multi_k = ggml_vec_dot_iq5_k_q8_0_multi;   break;
         case GGML_TYPE_IQ6_K:   multi_k = ggml_vec_dot_iq6_k_q8_0_multi;   break;
+        case GGML_TYPE_Q8_0:    multi_k = ggml_vec_dot_q8_0_q8_0_multi;    break;
         default: break;
     }
     // IQ2_S, IQ3_KS: the activation block scales as floats and their scaled sums, computed once per call (both kernels
@@ -4725,6 +4726,7 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
         case GGML_TYPE_IQ4_K:  multi_d = ggml_vec_dot_iq4_k_q8_0_multi;  break;
         case GGML_TYPE_IQ5_K:  multi_d = ggml_vec_dot_iq5_k_q8_0_multi;  break;
         case GGML_TYPE_IQ6_K:  multi_d = ggml_vec_dot_iq6_k_q8_0_multi;  break;
+        case GGML_TYPE_Q8_0:   multi_d = ggml_vec_dot_q8_0_q8_0_multi;   break;
         default: break;
     }
     if ((!multi_k && !multi_kf) || !multi_d || up_w->type != tk ||

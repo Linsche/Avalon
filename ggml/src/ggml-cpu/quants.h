@@ -130,6 +130,7 @@ void ggml_vec_dot_q2_0_q8_0_multi   (int n, float * GGML_RESTRICT s, const void 
 void ggml_vec_dot_iq4_k_q8_0_multi  (int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nc);
 void ggml_vec_dot_iq5_k_q8_0_multi  (int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nc);
 void ggml_vec_dot_iq6_k_q8_0_multi  (int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nc);
+void ggml_vec_dot_q8_0_q8_0_multi   (int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nc);
 // a weight row of any type with a to_float against q8_0 activations, by dequantization (reference, other architectures)
 void ggml_vec_dot_q8_0_dequant_generic(enum ggml_type type, int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy);
 void ggml_vec_dot_iq2_s_q8_0_generic(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy);
