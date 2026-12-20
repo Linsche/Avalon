@@ -13,6 +13,7 @@
 
 #include <array>
 #include <map>
+#include <set>
 #include <vector>
 
 struct llama_model;
@@ -135,6 +136,7 @@ struct llama_context {
     bool share_moe_cache(llama_context & owner);                                            // llama_share_moe_cache
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_tail(uint32_t n_tail);                                    // llama_set_embeddings_layer_inp_tail
+    void set_embeddings_layer_inp_dev_only(bool dev_only) { cparams.embeddings_layer_inp_dev_only = dev_only; }
     bool set_dflash_feat_from(llama_context & tgt, const int32_t * layer_ids, uint32_t n_layers, int64_t row0,
                               int64_t n_rows);                                              // llama_set_dflash_feat_from
     void set_nextn_layer_offset(int32_t offset);
@@ -456,6 +458,7 @@ private:
     std::vector<buffer_view<float>> embd_layer_inp;
     // with cparams.embeddings_layer_inp_tail: the batch row of the host buffers' row 0 (they hold the batch's last rows)
     int64_t embd_layer_inp_first = 0;
+    bool    embd_layer_inp_host_ok = true;   // the host buffers hold the last decode's rows (not left on the device only)
     // the layer inputs of the last decode left on the device (one ubatch holding the whole batch, in order), for a DFlash
     // draft (llama_set_dflash_feat_from); their row 0 is batch row layer_inp_dev_row0. Valid until the next decode
     std::vector<const ggml_tensor *> layer_inp_dev;
@@ -467,13 +470,17 @@ private:
     llama_context *       dflash_tgt = nullptr;      // the context those rows belong to
     ggml_backend_event_t  dflash_ev  = nullptr;      // recorded on this context's stream after its copies of them
     ggml_backend_event_t  dflash_wait_ev = nullptr;  // (the target) a draft's event to wait for before the next decode
+    ggml_backend_event_t  dflash_feat_ev = nullptr;  // recorded on the target's stream after its graph, waited for by this one's
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
         // the samplers at the last scheduler reservation: setting one of them again needs no new one
-        std::map<llama_seq_id, llama_sampler *> samplers_reserved;
+        // the shape keys (llama_sampler_backend_shape_key) of the samplers the reservations were made with: a chain of
+        // one of these shapes needs no new one (greedy and sampled requests in turn reserved the worst case each time,
+        // and lost every graph kept, 18 Dec.)
+        std::map<llama_seq_id, std::set<uint64_t>> samplers_reserved;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -546,7 +553,7 @@ private:
     // the graphs of small ubatches (decoding, speculative verification and drafting), one per shape, kept built
     // with their split and allocation (ggml_backend_sched_plan_*): a change of shape replays the graph of the new
     // shape instead of building, splitting and allocating it again; most recently used first
-    std::vector<std::pair<uint32_t, llm_graph_result_ptr>> gf_res_small;
+    std::vector<std::pair<uint64_t, llm_graph_result_ptr>> gf_res_small;
     llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch);
     void reset_graph_results();
 

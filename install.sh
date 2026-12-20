@@ -355,11 +355,12 @@ fi
 # ---------------------------------------------------------------------------------------------------------------------
 # HRX (optional, AVALON_HRX=1): AMD's experimental HIP runtime (github.com/ROCm/hrx-system, Apache 2.0 with LLVM exceptions,
 # licenses/LICENSE-hrx; not an official ROCm component) in place of ROCm's libamdhip64.so.7, preloaded by the launcher. Our
-# build of the branch avalon-1213 of github.com/freriadoc/hrx-system (the prompt ring's copies on the SDMA engine, one GPU
-# queue at start), made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 13 Dec.: Qwen3.8 MTP generation step -7.4 %,
-# Qwen4-35B-A3B -11 %, prompt equal. Measured on a gfx1100 only. The DFlash2 GPU drafter (LLAMA_DFLASH_PACK) is off under it
-HRX_TAG=hrx-avalon-1213
-HRX_SHA256=eb68267d2f32e2430efddbaf618796f9f52bda0f708b475eea9b594c4008806b
+# build of the branch avalon-1219 of github.com/freriadoc/hrx-system (HRX upstream 681bc01380 and the prompt ring's copies on
+# the SDMA engine, on a queue of their own), made in manylinux_2_28 (glibc 2.27 or later). RX 7900 XT, 19 Dec.: Qwen3.8 MTP
+# generation step -9 %, Qwen4-35B-A3B (DFlash2 drafter) -17 to -19 %, prompt equal. Measured on a gfx1100 only. The DFlash2
+# GPU drafter (LLAMA_DFLASH_PACK) is off under it
+HRX_TAG=hrx-avalon-1219
+HRX_SHA256=268c755aacaceb3f04571413ad4e46c5cea8ee0501ca6a5e1ac21a4b825bc67e
 HRX_LIB=${XDG_DATA_HOME:-$HOME/.local/share}/avalon/hrx/$HRX_TAG/libamdhip64.so.7
 HRX_DEFAULT=0
 if [ "${AVALON_HRX:-0}" = 1 ]; then
@@ -381,11 +382,13 @@ fi
 # pinned: when the kernel moves one of those pages (compaction), the driver stops every GPU queue of the server until
 # it has remapped it (steps of 0.5 - 2.5 s). No proactive compaction, no burst of reclaim and compaction after each
 # fragmentation event (watermark boost), kswapd woken a little earlier (a prompt's allocations no longer reclaim in the
-# server's own thread). System-wide, once: AVALON_TUNE=1 writes them with sudo.
+# server's own thread), and compaction leaves the pages the server mlocks (its experts) where they are. System-wide,
+# once: AVALON_TUNE=1 writes them with sudo.
 SYSCTL_FILE=/etc/sysctl.d/99-avalon-mem.conf
 SYSCTLS="vm.compaction_proactiveness = 0
 vm.watermark_boost_factor = 0
-vm.watermark_scale_factor = 30"
+vm.watermark_scale_factor = 30
+vm.compact_unevictable_allowed = 0"
 tune_needed=0
 while read -r key _ val; do
     [ "$(sysctl -n "$key" 2>/dev/null)" = "$val" ] || tune_needed=1
@@ -399,6 +402,13 @@ if [ $tune_needed = 1 ]; then
 $SYSCTLS
   run the installer again with AVALON_TUNE=1 to write them to $SYSCTL_FILE (sudo, once)"
     fi
+fi
+# the server mlocks its experts (most of the RAM): beyond the memlock limit they are left unlocked, and compaction can
+# move them again
+if [ "$(ulimit -l)" != unlimited ]; then
+    warn "the memlock limit is $(ulimit -l) KiB: the server cannot lock its experts in RAM (GPU stalls when the kernel
+  compacts memory). To lift it: echo '$USER - memlock unlimited' | sudo tee /etc/security/limits.d/99-avalon-memlock.conf
+  then log in again"
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------

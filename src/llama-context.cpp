@@ -90,8 +90,10 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
-// the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small)
-#define LLAMA_GRAPH_SMALL_MAX_SHAPES 8
+// the graphs of small ubatches kept, one per shape (LLAMA_GRAPH_SMALL_MAX_TOKENS, llama_context::gf_res_small): 16, a
+// DFlash2 draft of 7 verifies 1 to 8 tokens and injects as many (and the prompt's tail): at 8, the shapes evicted each
+// other and were built again (10 - 20 ms each, 18 Dec.); 32 for a greedy and a sampled chain in turn (the graphs of each)
+#define LLAMA_GRAPH_SMALL_MAX_SHAPES 32
 
 // the memory of the last stage of a pipeline over several GPUs (the default, LLAMA_STAGES=0 turns it off), paired with its first stage's: a batch
 // goes to the own memory only (each stage splits and applies it itself, in its decode), every sequence and state operation
@@ -714,6 +716,7 @@ llama_context::~llama_context() {
         ggml_backend_event_free(dflash_ev);
         dflash_ev = nullptr;
     }
+    if (dflash_feat_ev) { ggml_backend_event_free(dflash_feat_ev); dflash_feat_ev = nullptr; }
 
     // the first pipeline stage goes first: its copies land in this context's buffers. The boundary buffers before it:
     // they are borrowed from its MoE cache session and from this context's, both destroyed with their schedulers, and
@@ -1007,7 +1010,9 @@ void llama_context::sched_reserve() {
     } else {
         gf_res_reserve.reset(new llm_graph_result(cap_nodes));
     }
-    sampling.samplers_reserved = sampling.samplers;
+    for (const auto & [seq_id, sampler] : sampling.samplers) {
+        sampling.samplers_reserved[seq_id].insert(llama_sampler_backend_shape_key(sampler));
+    }
     gf_res_prev_active = nullptr;
 
     const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
@@ -1568,6 +1573,7 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
     output_reorder();
 
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
+    GGML_ASSERT(embd_layer_inp_host_ok && "the layer inputs were left on the device (llama_set_embeddings_layer_inp_dev_only)");
 
     return embd_layer_inp[lid].data;
 }
@@ -1810,8 +1816,19 @@ bool llama_context::set_dflash_feat_from(llama_context & tgt, const int32_t * la
         dflash_src = {};
         return false;
     }
-    // the target's graph done before the draft's stream copies its rows
-    tgt.synchronize();
+    // the target's graph done before the draft's stream copies its rows: an event on the target's stream, waited for on
+    // the draft's (the draft's decode is queued behind the target's verification, before the host waits for it:
+    // common_speculative_process_early); LLAMA_DFLASH_EARLY=0: the host waits for the target, as before
+    static const bool early = !getenv("LLAMA_DFLASH_EARLY") || atoi(getenv("LLAMA_DFLASH_EARLY")) != 0;
+    if (early && !dflash_feat_ev) {
+        dflash_feat_ev = ggml_backend_event_new(dev);
+    }
+    if (early && dflash_feat_ev) {
+        ggml_backend_event_record(dflash_feat_ev, tgt.layer_inp_dev_backend);
+        ggml_backend_event_wait(dst, dflash_feat_ev);
+    } else {
+        tgt.synchronize();
+    }
     dflash_tgt = &tgt;
     static bool logged = false;
     if (!logged) {
@@ -2024,10 +2041,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        // the reservation made with this very sampler still holds (a server slot gives its shared greedy chain back at
-        // each request, having taken it off at the previous one's release)
+        // the reservation made with a chain of the same backend graph (ops and shapes) still holds: a server slot gives
+        // its shared greedy chain back at each request, and a sampled request brings a chain of its own (seed) of the
+        // same shape (each new chain made the next request reserve the worst case again, ~0.2 - 0.35 s before its
+        // first token, 18 Dec.)
         const auto it = sampling.samplers_reserved.find(seq_id);
-        if (it == sampling.samplers_reserved.end() || it->second != sampler) {
+        if (it == sampling.samplers_reserved.end() || it->second.count(llama_sampler_backend_shape_key(sampler)) == 0) {
             sched_need_reserve = true;
         }
 
@@ -2805,6 +2824,7 @@ void llama_context::stage_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // TEMPORARY host timeline: batch rows, + 1000 for embeddings
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3862,6 +3882,14 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
         in_order = ubatch.data->batch_idxs[i] == (int32_t) (token_offset + i);
     }
     const bool whole = token_offset == 0 && n_tokens == n_tokens_all && in_order;
+    // a batch of one ubatch whose rows a DFlash draft reads on the device: no copy to the host (5 copies of the
+    // verification's rows on the target's stream, before the event the draft's injection waits for);
+    // LLAMA_DFLASH_HOST_ROWS=1: copied anyway
+    static const bool host_rows = getenv("LLAMA_DFLASH_HOST_ROWS") && atoi(getenv("LLAMA_DFLASH_HOST_ROWS")) != 0;
+    const bool dev_only = cparams.embeddings_layer_inp_dev_only && whole && !host_rows;
+    if (token_offset == 0) {
+        embd_layer_inp_host_ok = true;
+    }
 
     bool extracted = false;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
@@ -3888,7 +3916,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         const size_t row_bytes = row_floats * sizeof(float);
-        if (tail == 0) {
+        if (dev_only && ggml_is_contiguous(t) && il < layer_inp_dev.size()) {
+            embd_layer_inp_host_ok = false;
+        } else if (tail == 0) {
             const size_t dst_offset = token_offset * row_floats;
             GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
             // Tensor-split backends require a zero source offset.
@@ -4075,7 +4105,21 @@ llm_graph_result * llama_context::get_gf_res_small(const llama_ubatch & ubatch) 
     // and the kind of input: a DFlash draft's KV injection (embeddings, from the host or the device) and its block (tokens),
     // of the same size and without outputs, rebuilt each other's graph at every step
     const uint32_t kind = (ubatch.embd ? 1u : 0u) + (dflash_src.n_src > 0 ? 2u : 0u);
-    const uint32_t key = (ubatch.n_tokens * (LLAMA_GRAPH_SMALL_MAX_TOKENS + 1) + (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS)) * 4 + kind;
+    uint64_t key = (ubatch.n_tokens * (LLAMA_GRAPH_SMALL_MAX_TOKENS + 1) + (uint32_t) std::min<int64_t>(n_outputs, LLAMA_GRAPH_SMALL_MAX_TOKENS)) * 4 + kind;
+    // and the samplers of the graph (backend sampling): a greedy and a sampled chain in turn each had the graphs of the
+    // other rebuilt (their inputs are the chain's own tensors), 18 Dec.
+    for (const auto & [seq_id, smpl] : sampling.samplers) {
+        key ^= (llama_sampler_chain_uid(smpl) * 0xBF58476D1CE4E5B9ull + (uint64_t) seq_id) & ~0xFFFFull;
+    }
+    // and a DFlash draft's feature rows read in place: an injection after the prompt's tail and one after a verification
+    // of the same size read the target's features at two places (two graphs of the target), and rebuilt each other's
+    // graph twice a request (7 - 10 ms each, 18 Dec.)
+    if (dflash_src.n_src > 0) {
+        const char * p = llm_graph_dflash_feat_direct(&dflash_src, 0, ubatch.n_tokens);
+        if (p) {
+            key ^= (uint64_t) (uintptr_t) p * 0x9E3779B97F4A7C15ull & ~0xFFFFull;
+        }
+    }
     for (size_t i = 0; i < gf_res_small.size(); i++) {
         if (gf_res_small[i].first == key) {
             std::rotate(gf_res_small.begin(), gf_res_small.begin() + i, gf_res_small.begin() + i + 1);
@@ -6183,8 +6227,13 @@ void llama_set_embeddings_layer_inp_tail(llama_context * ctx, uint32_t n_tail) {
     ctx->set_embeddings_layer_inp_tail(n_tail);
 }
 
+void llama_set_embeddings_layer_inp_dev_only(llama_context * ctx, bool dev_only) {
+    ctx->set_embeddings_layer_inp_dev_only(dev_only);
+}
+
 int32_t llama_get_embeddings_layer_inp_first(llama_context * ctx) {
-    ctx->synchronize();
+    // set by the decode call itself (extract_layer_inputs), on the host: no wait for the device (a DFlash draft queued
+    // behind the target's graph reads it before the host waits; llama_get_embeddings_layer_inp waits for the rows)
     return ctx->get_embeddings_layer_inp_first();
 }
 

@@ -5206,6 +5206,27 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_DFLASH_CONV
+struct test_dflash_conv : public test_case {
+    const int64_t n_embd, n_groups, kernel, n_tokens;
+    const int side, block_size;
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_embd, n_groups, kernel, n_tokens, side, block_size);
+    }
+
+    test_dflash_conv(int64_t n_embd = 2048, int64_t n_groups = 128, int64_t kernel = 2, int64_t n_tokens = 8,
+            int side = 0, int block_size = 8)
+        : n_embd(n_embd), n_groups(n_groups), kernel(kernel), n_tokens(n_tokens), side(side), block_size(block_size) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_groups * kernel * 2, n_tokens);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, kernel, 2);
+        return ggml_dflash_conv(ctx, hidden, dynamic, base, side, block_size);
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -6221,17 +6242,20 @@ struct test_qsa_decode : public test_case {
     const int64_t   n_cells, n_real, n_top, n_t;
     const ggml_type type_idx, type_K, type_V;
     const int       pos_pattern; // 0: contiguous 1D tok_pos; 1: M-RoPE repeats (pos < rank); 2: draft gaps (pos > rank)
+    const int64_t   n_head;
 
-    std::string vars() override { return VARS_TO_STR8(n_cells, n_real, n_top, n_t, type_idx, type_K, type_V, pos_pattern); }
+    std::string vars() override {
+        return VARS_TO_STR8(n_cells, n_real, n_top, n_t, type_idx, type_K, type_V, pos_pattern) + (n_head != 24 ? ",n_head=" + std::to_string(n_head) : "");
+    }
     double max_nmse_err() override { return 5e-4; }
 
     test_qsa_decode(int64_t n_cells = 2048, int64_t n_real = 40, int64_t n_top = 64, int64_t n_t = 2,
             ggml_type type_idx = GGML_TYPE_F32, ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q4_0,
-            int pos_pattern = 0)
+            int pos_pattern = 0, int64_t n_head = 24)
         : n_cells(n_cells), n_real(n_real), n_top(n_top), n_t(n_t),
-          type_idx(type_idx), type_K(type_K), type_V(type_V), pos_pattern(pos_pattern) {}
+          type_idx(type_idx), type_K(type_K), type_V(type_V), pos_pattern(pos_pattern), n_head(n_head) {}
 
-    static constexpr int64_t kpool = 4, D = 256, n_head = 24, n_kvh = 2, idx_dim = 128, n_idx_h = 4, n_tail = 256;
+    static constexpr int64_t kpool = 4, D = 256, n_kvh = 2, idx_dim = 128, n_idx_h = 4, n_tail = 256;
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_pool = n_cells/kpool + 64;
@@ -12804,6 +12828,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // ne[2] > 65535 exceeds the CUDA gridDim.y limit (#27901)
     test_cases.emplace_back(new test_rms_norm_mul_rope({4, 1, 65536, 1}, 1e-6f, false, false, false, GGML_ROPE_TYPE_NORMAL));
     test_cases.emplace_back(new test_rms_norm_mul_rope({4, 1, 65536, 1}, 1e-6f, false, true,  false, GGML_ROPE_TYPE_NEOX));
+    for (int side : {0, 1}) {
+        for (int bs : {1, 2, 8}) {
+            test_cases.emplace_back(new test_dflash_conv(2048, 128, 2, 16, side, bs));
+        }
+        test_cases.emplace_back(new test_dflash_conv(256, 16, 3, 12, side, 4));
+        test_cases.emplace_back(new test_dflash_conv(2048, 128, 2, 8, side, 8));
+    }
+
     for (int64_t d_conv : {3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
@@ -13788,6 +13820,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8192,  2, 1, 1 }, 2051, true));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 33024, 4, 1, 1 }, 2051, true));
+    // an indexer's 4 - 6 verified tokens on long contexts: the fused kernel with fewer blocks per row than 32
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65536, 4, 1, 1 }, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 131072, 5, 1, 1 }, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 262144, 6, 1, 1 }, 2048, true));
     // the QSA indexer's prompt slices: many rows of pooled blocks, 512 kept (GGML_CUDA_TOPK_ROW's kernel)
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 32768, 40, 1, 1 }, 512));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 8195, 33, 1, 1 }, 512, true));
@@ -14144,6 +14180,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 2, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // 8 query heads a KV head (Qwen4)
+    test_cases.emplace_back(new test_qsa_decode(2048, 300, 64, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 16));
+    test_cases.emplace_back(new test_qsa_decode(2048,  40, 64, 5, GGML_TYPE_F32,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0, 16));
     for (int pos_pattern : { 1, 2 }) {
         for (int64_t n_real : { 0, 40, 300 }) {
             test_cases.emplace_back(new test_qsa_decode(2048, n_real, 64, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, pos_pattern));
@@ -14537,6 +14576,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 3, {128, 512, 0, 0}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F32, 2560, 1, {128, 512, 0, 0}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_F16, 256, 2, {64, 48, 7, 0}));
+    // BF16 groups up to 8 columns, where a product alone would take mmf (qwen4exp's K / V, indexer Q / K, beta / alpha)
+    test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 2048, 4, {512, 512, 0, 0}));
+    test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 2048, 5, {512, 128, 0, 0}));
+    test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 2048, 8, {32, 32, 0, 0}));
     test_cases.emplace_back(new test_mul_mat_multi(GGML_TYPE_BF16, 512, 8, {24, 16, 40, 8}));
     test_cases.emplace_back(new test_gated_norm({128, 48, 1, 1}));
     test_cases.emplace_back(new test_gated_norm({128, 48, 3, 1}));
@@ -14691,6 +14734,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // QSA decode at a verification of width 5, 65k cells (Qwen4: 16 heads, 2 KV heads; Qwen3.8: 24)
+    test_cases.emplace_back(new test_qsa_decode(65536, 16000, 512, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 16));
+    test_cases.emplace_back(new test_qsa_decode(65536, 16000, 512, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 24));
     // the prompt's MoE block at Qwen3.8's shape (GGML_CUDA_MOE_GROUPED=G against ungrouped)
     for (int n_tok : {4768, 9536}) {
         test_cases.emplace_back(new test_moe_block(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 512, 10, 2560, 640, n_tok));
@@ -14986,6 +15032,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (ggml_type type_a : all_types) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, type_b, 4096, bs, 14336, {1,  1}, {1, 1}));
+            }
+        }
+    }
+
+    // TEST kdec (16 Dec.): qwen4 verification products, K-quants at 2 - 8 columns (filter: -p "k=2048")
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t m : {2048, 12288, 248320}) {
+            for (int bs : {2, 3, 4, 5, 8}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, bs, 2048, {1, 1}, {1, 1}));
             }
         }
     }
