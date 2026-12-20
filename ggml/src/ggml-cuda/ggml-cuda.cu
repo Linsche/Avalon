@@ -435,6 +435,23 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // ~10 % fewer entries moved and evicted per loan. Not measured on Windows. An explicit value is kept, 0 turns it off.
     setenv("GGML_CUDA_MOE_RING_PREFILL", "900", /*overwrite =*/ 0);
 #endif
+    // Under fewer than 3 hardware queues (a user's GPU_MAX_HW_QUEUES), the MoE cache's fill stream must not share the queue
+    // of the compute stream: a kernel there that waits for the host (the hosted block's entry, k_moe_split_wait) holds the
+    // queue, and a barrier ROCclr puts on the fill stream every DEBUG_CLR_MAX_BATCH_SIZE commands waits behind it, while
+    // the host waits for that stream's copies: the GPU hangs (ROCm 10.2, an image batch then a text batch; Avalon#147,
+    // #117). The fill stream is created at the least priority, but ROCm 10.2 maps every priority onto the same queues
+    // unless DEBUG_HIP_IGNORE_STREAM_PRIORITY=0: then it gets a queue of its own (one more queue; under the default cap the
+    // count is unchanged: 8 compute queues after a long prompt either way). An explicit value is kept
+    {
+        const char * q = getenv("GPU_MAX_HW_QUEUES");
+        if (q && atoi(q) > 0 && atoi(q) < 3) {
+#ifdef _WIN32
+            set_default("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0");
+#else
+            setenv("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0", /*overwrite =*/ 0);
+#endif
+        }
+    }
 }
 #elif !defined(GGML_USE_MUSA) && !defined(_WIN32)
 // CUDA loads a module lazily, at the first launch of one of its kernels (the default since CUDA 12.2), and loading it
@@ -4208,6 +4225,34 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
+#if defined(GGML_USE_HIP)
+// The float products of an activation (qwen4exp's alpha / beta, BF16) launched without the barrier behind the
+// quantized products of the same activation (qkv / z, 63 us): they read nothing of each other. On by default
+// (GGML_CUDA_MM_AO=0 turns it off): RX 7900 XT, ROCm 10.2, Qwen4 IQ4K + MTP, short decode step 11.98 / 12.00 ->
+// 11.87 / 11.88 ms; RX 6800 XT -0.85 / -1.05 % (#145).
+// Sound because the quantized launch keeps its barrier: it starts once all before it has ended, and the float launch
+// is behind it in the queue (tests/gapbench4). Only inside a graph capture, whose last node says that nothing was
+// put on the stream between the two launches.
+struct ggml_cuda_mm_ao_mark {
+    const ggml_cgraph * cgraph = nullptr;
+    int                 last   = -1;        // the last node of the quantized products
+    const void *        act    = nullptr;   // their activation
+    unsigned long long  id     = 0;         // the capture
+    hipGraphNode_t      tail   = nullptr;   // its last node, their kernel
+    cudaStream_t        stream = nullptr;
+    int                 n      = 0;
+    const char *        lo[GGML_CUDA_MMVQ_MULTI_MAX];
+    const char *        hi[GGML_CUDA_MMVQ_MULTI_MAX];
+};
+static thread_local ggml_cuda_mm_ao_mark g_ggml_cuda_mm_ao;
+
+static bool ggml_cuda_mm_ao_on() {
+    static const bool on = getenv("GGML_CUDA_MM_AO") == nullptr || atoi(getenv("GGML_CUDA_MM_AO")) != 0;
+    return on;
+}
+
+#endif // defined(GGML_USE_HIP)
+
 static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
     return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
@@ -4314,6 +4359,17 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
 static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+
+#if defined(GGML_USE_HIP)
+    // the launches without the barrier (hipExtAnyOrderLaunch) are not the same as in the capture the exec was built from
+    if (graph->ao_sig != g_ggml_cuda_ao_sig) {
+        graph->ao_sig = g_ggml_cuda_ao_sig;
+        CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
+        graph->instance = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
 
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
@@ -5951,7 +6007,7 @@ static bool ggml_cuda_router_defer_ok(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * y = node->src[1];
     const int64_t k = w->ne[0];
-    if (w->type != GGML_TYPE_BF16 || w->ne[1] != TOPK_MOE_HOSTED_N_EXPERT || w->ne[2] != 1 || w->ne[3] != 1 ||
+    if (w->type != GGML_TYPE_BF16 || !topk_moe_hosted_n_expert_ok(w->ne[1]) || w->ne[2] != 1 || w->ne[3] != 1 ||
             !ggml_is_contiguous(w) || !w->buffer || !ggml_backend_buft_is_cuda(w->buffer->buft) ||
             y->type != GGML_TYPE_F32 || y->ne[0] != k || y->ne[1] < 1 || y->ne[1] > 8 || y->ne[2] != 1 || y->ne[3] != 1 ||
             y->nb[0] != sizeof(float) || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
@@ -8230,7 +8286,47 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     }
                 }
                 if (ok) {
+#if defined(GGML_USE_HIP)
+                    const ggml_cuda_mm_ao_mark & mk = g_ggml_cuda_mm_ao;
+                    // the main stream only: a side stream forked behind the quantized products has their kernel as its tail too
+                    // (and no concurrent streams at all: a fork behind the float products would wait for them only)
+                    if (ggml_cuda_mm_ao_on() && mk.cgraph == cgraph && mk.act == src1->data && mk.tail != nullptr &&
+                            cuda_ctx->curr_stream_no == 0 && mk.stream == cuda_ctx->stream() &&
+                            cuda_ctx->stream_context().concurrent_events.empty()) {
+                        int prev = i - 1;
+                        while (prev > mk.last && ggml_cuda_is_view_or_noop(cgraph->nodes[prev])) {
+                            prev--;
+                        }
+                        unsigned long long id = 0;
+                        bool ao = prev == mk.last && ggml_cuda_capture_tail(cuda_ctx->stream(), &id) == mk.tail && id == mk.id;
+                        const char * al = (const char *) src1->data, * ah = al + ggml_nbytes(src1);
+                        for (int q = 0; q < mk.n && ao; q++) {
+                            ao = !(al < mk.hi[q] && mk.lo[q] < ah);   // this activation's whole range, not its address only
+                        }
+                        for (int m = 0; m < n && ao; m++) {
+                            const char * lo = (const char *) d[m]->data, * hi = lo + ggml_nbytes(d[m]);
+                            const char * wl = (const char *) w[m]->data, * wh = wl + ggml_nbytes(w[m]);
+                            for (int q = 0; q < mk.n && ao; q++) {
+                                ao = !(lo < mk.hi[q] && mk.lo[q] < hi) && !(wl < mk.hi[q] && mk.lo[q] < wh);
+                            }
+                        }
+                        if (ao) {
+                            g_ggml_cuda_launch_ao = true;
+                            static bool said = false;
+                            if (!said) {
+                                said = true;
+                                GGML_LOG_INFO("%s: float products launched without the barrier behind the quantized ones of the same activation (GGML_CUDA_MM_AO)\n", __func__);
+                            }
+                        }
+                    }
+#endif // defined(GGML_USE_HIP)
                     ggml_cuda_mul_mat_vec_f_multi(*cuda_ctx, w, d, n, src1);
+#if defined(GGML_USE_HIP)
+                    if (g_ggml_cuda_launch_ao) {
+                        g_ggml_cuda_launch_ao = false;   // not taken: no later launch may get it
+                        GGML_LOG_ERROR("%s: the launch without the barrier was not taken (GGML_CUDA_MM_AO)\n", __func__);
+                    }
+#endif // defined(GGML_USE_HIP)
                     return idx[n - 1] - i;
                 }
             }
@@ -8299,6 +8395,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 if (ok) {
                     ggml_cuda_mul_mat_vec_q_multi(*cuda_ctx, w, d, n, src1);
+#if defined(GGML_USE_HIP)
+                    if (ggml_cuda_mm_ao_on()) {
+                        ggml_cuda_mm_ao_mark & mk = g_ggml_cuda_mm_ao;
+                        mk.cgraph = cgraph;
+                        mk.last   = idx[n - 1];
+                        mk.act    = src1->data;
+                        mk.stream = cuda_ctx->stream();
+                        mk.tail   = ggml_cuda_capture_tail(mk.stream, &mk.id);
+                        mk.n      = n;
+                        for (int m = 0; m < n; m++) {
+                            mk.lo[m] = (const char *) d[m]->data;
+                            mk.hi[m] = mk.lo[m] + ggml_nbytes(d[m]);
+                        }
+                    }
+#endif // defined(GGML_USE_HIP)
                     return idx[n - 1] - i;
                 }
             }
@@ -8842,6 +8953,10 @@ return -1;
 }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+#if defined(GGML_USE_HIP)
+    g_ggml_cuda_mm_ao = {};   // no mark from another graph
+    g_ggml_cuda_ao_sig = 0;
+#endif // defined(GGML_USE_HIP)
     struct elided_guard {
         ggml_backend_cuda_context * c;
         ~elided_guard() { ggml_cuda_elided_release(c); c->rescue_pool = nullptr; }
@@ -9488,6 +9603,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_moe_hosted_flush(*cuda_ctx, nullptr);
             ggml_cuda_topk_moe_pending_flush(*cuda_ctx);
             ggml_cuda_router_flush(*cuda_ctx);
+            ggml_cuda_qwen4_hc_chain_end();   // a K1K2 whose chained K3 never came: its flag lowered inside this graph
             ggml_cuda_audit_step(cuda_ctx, cgraph, cgraph->n_nodes);
             if (depchain) {
                 ggml_cuda_depchain_report(cgraph, units);
@@ -9520,6 +9636,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+#if defined(GGML_USE_HIP)
+            graph->ao_sig = g_ggml_cuda_ao_sig;
+#endif // defined(GGML_USE_HIP)
         }
         if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
