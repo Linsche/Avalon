@@ -35,3 +35,14 @@ bool ggml_cuda_gdn_commit_async(int device, float * const * states, float * cons
 void ggml_cuda_gdn_commit_join(int device, cudaStream_t stream, const ggml_cgraph * cgraph);
 // the host waits for a pending commit (before reading or writing the states from the host)
 void ggml_cuda_gdn_commit_wait(int device);
+
+// the delta product of NemoChonk on the plain kernel: q, the decay and v reach the gated delta net through PADs (q to the
+// r updates of a token, the decay to its first update, v to the state's width); the kernel reads their sources instead
+// (gated_delta_net_args::hh_*), and the PADs are not run when the net is their only reader (ggml_cuda_gdn_hh_absorbs_pad)
+struct ggml_cuda_gdn_hh {
+    const ggml_tensor * pq = nullptr, * pg = nullptr, * pv = nullptr;   // the PAD nodes
+    const float * q = nullptr, * g = nullptr, * v = nullptr;
+    int r = 0, vc = 0;
+    int64_t sq_tok = 0, sg_tok = 0, sv_tok = 0, sv_step = 0, sv_head = 0;
+};
+bool ggml_cuda_gdn_hh_match(const ggml_tensor * dst, ggml_cuda_gdn_hh * hh);

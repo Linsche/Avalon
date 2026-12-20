@@ -199,7 +199,7 @@ static void launch_gated_delta_net(
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K, const int32_t * state_ids, int64_t state_row_stride,
-        const gdn_replay_args & rp, cudaStream_t stream, ggml_cuda_mk * mk = nullptr) {
+        const gdn_replay_args & rp, cudaStream_t stream, ggml_cuda_mk * mk = nullptr, const ggml_cuda_gdn_hh * hh = nullptr) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
@@ -212,7 +212,7 @@ static void launch_gated_delta_net(
     // RX 6800, 2048 tokens: 3.97 -> 3.49 ms, 9536 tokens: 22.3 -> 16.2 ms; slower with a key head per value head. GGML_CUDA_GDN_BLOCKED=0: off
     static const bool blocked_on = !getenv("GGML_CUDA_GDN_BLOCKED") || atoi(getenv("GGML_CUDA_GDN_BLOCKED")) != 0;
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const bool blocked = blocked_on && GGML_CUDA_CC_IS_RDNA2(cc) && S_v == 128 && n_tokens >= 64 && neqk1 < H &&
+    const bool blocked = blocked_on && hh == nullptr && GGML_CUDA_CC_IS_RDNA2(cc) && S_v == 128 && n_tokens >= 64 && neqk1 < H &&
         (uintptr_t) q_d % 16 == 0 && (uintptr_t) k_d % 16 == 0 && sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0;
     int num_warps = 4;
     while (num_warps > 1 && H*n_seqs*(S_v / (cols_per_warp * num_warps)) < nsm) {
@@ -231,6 +231,10 @@ static void launch_gated_delta_net(
     a.neqk1_magic = init_fastdiv_values(neqk1); a.rq3_magic = init_fastdiv_values(rq3);
     a.scale = scale; a.state_slot_stride = state_slot_stride; a.K = K; a.state_ids = state_ids; a.state_row_stride = state_row_stride;
     a.rp = rp; a.gz = (int) grid_dims.z; a.nwarps = num_warps;
+    a.hh_q = hh ? hh->q : nullptr; a.hh_g = hh ? hh->g : nullptr; a.hh_v = hh ? hh->v : nullptr;
+    a.hh_r = hh ? hh->r : 0; a.hh_vc = hh ? hh->vc : 0;
+    a.hh_sq_tok = hh ? hh->sq_tok : 0; a.hh_sg_tok = hh ? hh->sg_tok : 0; a.hh_sv_tok = hh ? hh->sv_tok : 0;
+    a.hh_sv_step = hh ? hh->sv_step : 0; a.hh_sv_head = hh ? hh->sv_head : 0;
     // the multi-task kernel takes it (mk.cuh): S_v 128, four columns and four warps, no KDA, replay or kept states
     if (mk && S_v == 128 && !KDA && !keep_rs_t && !replay && cols_per_warp == gdn_cols_per_warp && num_warps == 4 &&
             warp_size == 32 && ggml_cuda_mk_add_gdn(mk, a)) {
@@ -493,9 +497,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_ids, state_row_stride, rp, stream);
         } else {
+            ggml_cuda_gdn_hh hh;
+            const bool use_hh = ctx.gdn_hh.count(dst) > 0 && ggml_cuda_gdn_hh_match(dst, &hh);
+            static bool said = false;
+            if (use_hh && !said) {
+                said = true;
+                GGML_LOG_INFO("%s: the delta product's PADs read in place (%d updates a token, %d of %d value columns)\n",
+                        __func__, hh.r, hh.vc, (int) S_v);
+            }
             launch_gated_delta_net<false, false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_ids, state_row_stride, rp, stream, ctx.mk);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, state_ids, state_row_stride, rp, stream, ctx.mk,
+                use_hh ? &hh : nullptr);
         }
     }
 }
@@ -642,4 +655,71 @@ void ggml_cuda_op_gated_delta_net_commit(
 
 const ggml_tensor * ggml_cuda_gdn_state_gather_of(const ggml_backend_cuda_context & ctx, const ggml_tensor * state) {
     return ggml_cuda_gathered_rows_of(ctx, state);
+}
+
+// through reshapes and views at offset 0: the tensor they show
+static const ggml_tensor * gdn_hh_root(const ggml_tensor * t) {
+    while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->view_offs == 0 && t->view_src) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// a PAD of F32 by these sizes (lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3), not circular
+static bool gdn_hh_pad(const ggml_tensor * p, const int32_t (&pads)[8]) {
+    if (!p || p->op != GGML_OP_PAD || p->type != GGML_TYPE_F32 || p->src[0]->type != GGML_TYPE_F32 ||
+            p->src[0]->nb[0] != sizeof(float) || !ggml_is_contiguous(p) || ggml_get_op_params_i32(p, 8) != 0) {
+        return false;
+    }
+    for (int k = 0; k < 8; k++) {
+        if (ggml_get_op_params_i32(p, k) != pads[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_cuda_gdn_hh_match(const ggml_tensor * dst, ggml_cuda_gdn_hh * hh) {
+    static const bool on = !getenv("GGML_CUDA_GDN_HH") || atoi(getenv("GGML_CUDA_GDN_HH")) != 0;
+    if (!on || dst->op != GGML_OP_GATED_DELTA_NET || dst->src[6] != nullptr || ggml_get_op_params_i32(dst, 0) > 1) {
+        return false;
+    }
+    const ggml_tensor * src_k = dst->src[1];
+    const ggml_tensor * src_v = dst->src[2];
+    const ggml_tensor * src_g = dst->src[3];
+    const int64_t S_v = src_v->ne[0], H = src_v->ne[1], n_tokens = src_v->ne[2];
+    if (src_v->ne[3] != 1 || src_g->ne[0] != 1 || n_tokens >= 64 || ggml_cuda_gdn_wmma_usable(dst)) {
+        return false;
+    }
+    const ggml_tensor * pq = gdn_hh_root(dst->src[0]);
+    const ggml_tensor * pg = gdn_hh_root(src_g);
+    const ggml_tensor * pv = gdn_hh_root(src_v);
+    if (!pq || pq->op != GGML_OP_PAD || !pg || !pv) {
+        return false;
+    }
+    const int r = ggml_get_op_params_i32(pq, 4) + 1;
+    const ggml_tensor * qs = pq->src[0];
+    const ggml_tensor * gs = pg->src[0];
+    const ggml_tensor * vs = pv->src[0];
+    if (r < 2 || n_tokens % r != 0 || !gdn_hh_pad(pq, { 0, 0, 0, 0, r - 1, 0, 0, 0 }) ||
+            !gdn_hh_pad(pg, { 0, 0, 0, r - 1, 0, 0, 0, 0 }) || !gdn_hh_pad(pv, { 0, (int32_t) (S_v - vs->ne[0]), 0, 0, 0, 0, 0, 0 })) {
+        return false;
+    }
+    const int64_t T = n_tokens / r;
+    // q: [S_v, H, 1, T] with k's head stride; the decay [H, 1, T]; v [vc, H, r, T]; none of them left unwritten
+    if (qs->ne[0] != S_v || qs->ne[1] != H || qs->ne[2] != 1 || qs->ne[3] != T || qs->nb[1] != src_k->nb[1] ||
+            gs->ne[0] != H || gs->ne[1] != 1 || gs->ne[2] != T || gs->ne[3] != 1 ||
+            vs->ne[0] < 1 || vs->ne[0] > S_v || vs->ne[1] != H || vs->ne[2] != r || vs->ne[3] != T ||
+            (gdn_hh_root(qs)->flags & GGML_TENSOR_FLAG_ELIDED) || (gdn_hh_root(vs)->flags & GGML_TENSOR_FLAG_ELIDED)) {
+        return false;
+    }
+    hh->pq = pq; hh->pg = pg; hh->pv = pv;
+    hh->q = (const float *) qs->data; hh->g = (const float *) gs->data; hh->v = (const float *) vs->data;
+    hh->r = r; hh->vc = (int) vs->ne[0];
+    hh->sq_tok  = qs->nb[3] / sizeof(float);
+    hh->sg_tok  = gs->nb[2] / sizeof(float);
+    hh->sv_head = vs->nb[1] / sizeof(float);
+    hh->sv_step = vs->nb[2] / sizeof(float);
+    hh->sv_tok  = vs->nb[3] / sizeof(float);
+    return true;
 }

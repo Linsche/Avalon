@@ -1732,6 +1732,8 @@ struct ggml_backend_cuda_context {
     size_t rescue_pool_next = 0;
     // nodes another kernel computes (the shared expert's gate, in the hosted MoE block's merge): skipped
     std::unordered_set<const ggml_tensor *> absorbed;
+    // gated delta nets that read their PADs' sources themselves (ggml_cuda_gdn_hh_plan; the PADs are in absorbed)
+    std::unordered_set<const ggml_tensor *> gdn_hh;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

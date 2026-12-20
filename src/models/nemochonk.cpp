@@ -423,8 +423,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             d*mixed->nb[0], mixed->nb[1], mixed->nb[2], 0), 1e-6f);
     ggml_build_forward_expand(gf, qk);
     qk = ggml_reshape_3d(ctx0, qk, d*h*(1 + r), 1, n_tokens);
+    // (one token: the token stride of a contiguous view, so that k needs no copy and qk stays alive up to the delta net)
     auto qk_part = [&](int64_t offset, int64_t steps) {
-        return ggml_view_4d(ctx0, qk, d, h, steps, n_tokens, d*qk->nb[0], d*h*qk->nb[0], qk->nb[2], offset*qk->nb[0]);
+        return ggml_view_4d(ctx0, qk, d, h, steps, n_tokens, d*qk->nb[0], d*h*qk->nb[0],
+                n_tokens == 1 ? d*h*steps*qk->nb[0] : qk->nb[2], offset*qk->nb[0]);
     };
     auto * q     = qk_part(0,   1);
     auto * k     = qk_part(h*d, r);

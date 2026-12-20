@@ -30,6 +30,13 @@ struct gated_delta_net_args {
     gdn_replay_args rp;
     int gz, nwarps;   // the grid's z (column blocks) and the warps of a block
     int st_slc;       // GGML_CUDA_GDN_STORE_SLC: the state written slc dlc (RDNA3)
+    // the delta product (NemoChonk): hh_r updates per token (n_tokens counts them), q read at the last one only (hh_q:
+    // one row per token, heads by sq1), the decay at the first one only (hh_g: one value per head and token), v of
+    // hh_vc columns (the state's others stay zero: not computed). The PADs that gave them their padded shapes are not
+    // run (ggml_cuda_gdn_hh_match). hh_r 0: off
+    const float * hh_q; const float * hh_g; const float * hh_v;
+    int hh_r, hh_vc;
+    int64_t hh_sq_tok, hh_sg_tok, hh_sv_tok, hh_sv_step, hh_sv_head;
 };
 
 // TEST (16 Dec.): the state written just before the FFN of the layer leaves dirty L2 lines the gate's reads write back
@@ -190,10 +197,29 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
         }
     }
 
+    const bool hh       = !KDA && !replay && !blocked && a.hh_r > 0;
+    const bool hh_quiet = hh && col >= a.hh_vc;   // a column of the padding: zero state, zero v, its output unread
+
     for (int t = 0; t < n_tokens; t++) {
         const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
         const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
         const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+        int  hh_step = 0;
+        bool hh_read = true;   // q read at this update
+        if (hh) {
+            const int64_t tok = t / a.hh_r;
+            hh_step = (int) (t - tok * a.hh_r);
+            hh_read = hh_step == a.hh_r - 1;
+            q_t = a.hh_q + tok * a.hh_sq_tok + iq1 * sq1;
+            v_t = a.hh_v + tok * a.hh_sv_tok + hh_step * a.hh_sv_step + h_idx * a.hh_sv_head;
+            if (hh_quiet) {
+                if (lane_in_col == 0) {
+                    attn_data[col] = 0.0f;
+                }
+                attn_data += S_v * H;
+                continue;
+            }
+        }
 
         const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
         const float * beta_t = beta + gb_offset;
@@ -219,7 +245,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = row_of(r);
                 k_reg[r] = k_t[i];
-                q_reg[r] = q_t[i];
+                q_reg[r] = hh_read ? q_t[i] : 0.0f;
             }
         }
 
@@ -256,7 +282,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
         }
 
         if constexpr (!KDA) {
-            const float g_val = expf(*g_t);
+            const float g_val = !hh ? expf(*g_t) : hh_step == 0 ? expf(a.hh_g[(t / a.hh_r) * a.hh_sg_tok + h_idx]) : 1.0f;
 
             // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
             float kv_shard = 0.0f;
@@ -267,7 +293,7 @@ static __device__ __forceinline__ void gated_delta_net_body(const gated_delta_ne
             float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
 
             // delta[col] = (v[col] - g * kv[col]) * beta
-            float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+            float delta_col = (v_t[col] - g_val * kv_col) * beta_val;   // (hh: col < hh_vc here)
 
             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]

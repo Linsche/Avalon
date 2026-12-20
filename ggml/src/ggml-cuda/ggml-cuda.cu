@@ -4458,6 +4458,91 @@ static bool ggml_cuda_node_writes_into(const ggml_tensor * n, const char * lo0, 
 // writes them, so the kernel may write the new state over the row it reads; no node in between may
 // write the cache.
 // plan: by the graph alone, before the tensors have an address (what graph_optimize leaves unallocated)
+// the uses of t in the graph (its readers' source slots)
+static int ggml_cuda_use_count_of(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
+    return ggml_bitset_get(cgraph->visited_hash_set.used, pos) ? cgraph->use_counts[pos] : 0;
+}
+
+// whether every use of t lies in nodes [from, to] and is the node `to` or a view read the same way
+static bool ggml_cuda_read_only_by(const ggml_cgraph * cgraph, const ggml_tensor * t, int from, int to, int depth = 0) {
+    if (depth > 4 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    int seen = 0;
+    for (int k = from; k <= to; k++) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (n->src[j] != t) {
+                continue;
+            }
+            seen++;
+            if (k != to && !(ggml_cuda_is_view_or_noop(n) && ggml_cuda_read_only_by(cgraph, n, k + 1, to, depth + 1))) {
+                return false;
+            }
+        }
+    }
+    return seen > 0 && seen == ggml_cuda_use_count_of(cgraph, t);
+}
+
+// the delta product's gated delta net reading its PADs' sources itself (ggml_cuda_gdn_hh_match), decided at the first of
+// its PADs (node i): each PAD read by the net alone, and no node from the PAD to the net (the net included) writing over
+// the PAD's source (ggml-alloc frees it after the PAD, its last reader in the graph). Then the PADs are absorbed (not run)
+// and the net is in gdn_hh. Returns whether node i is absorbed
+static bool ggml_cuda_gdn_hh_plan(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * pad = cgraph->nodes[i];
+    if (ctx->absorbed.count(pad)) {
+        return true;
+    }
+    int k = i + 1;
+    while (k < cgraph->n_nodes && k <= i + 64 && cgraph->nodes[k]->op != GGML_OP_GATED_DELTA_NET) {
+        k++;
+    }
+    ggml_cuda_gdn_hh hh;
+    if (k >= cgraph->n_nodes || k > i + 64 || !ggml_cuda_gdn_hh_match(cgraph->nodes[k], &hh) ||
+            (hh.pq != pad && hh.pg != pad && hh.pv != pad)) {
+        return false;
+    }
+    const ggml_tensor * gdn = cgraph->nodes[k];
+    const ggml_tensor * pads[3] = { hh.pq, hh.pg, hh.pv };
+    int idx[3] = { -1, -1, -1 };
+    for (int j = std::max(0, k - 128); j < k; j++) {
+        for (int p = 0; p < 3; p++) {
+            if (cgraph->nodes[j] == pads[p]) {
+                idx[p] = j;
+            }
+        }
+    }
+    const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data, * a1 = a0 + ggml_nbytes(a);
+        const char * b0 = (const char *) b->data, * b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    for (int p = 0; p < 3; p++) {
+        // the first of the three decides (a later one finds the decision in absorbed)
+        if (idx[p] < 0 || idx[p] < i || !ggml_cuda_read_only_by(cgraph, pads[p], idx[p] + 1, k)) {
+            return false;
+        }
+        const ggml_tensor * src = pads[p]->src[0];
+        for (int j = idx[p] + 1; j <= k; j++) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (!ggml_cuda_is_view_or_noop(n) && n->data && overlap(n, src)) {
+                return false;
+            }
+        }
+    }
+    for (const ggml_tensor * p : pads) {
+        ctx->absorbed.insert(p);
+    }
+    ctx->gdn_hh.insert(gdn);
+    static bool said = false;
+    if (!said) {
+        said = true;
+        GGML_LOG_INFO("%s: %s reads its PADs' sources (%d updates a token)\n", __func__, gdn->name, hh.r);
+    }
+    return true;
+}
+
 static bool ggml_cuda_gdn_absorbs_gather(const ggml_cgraph * cgraph, int idx, bool plan = false) {
     const ggml_tensor * gr = cgraph->nodes[idx];
     const ggml_tensor * src = gr->src[0];
@@ -8908,6 +8993,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             cuda_ctx->gdn_gathers.clear();
             cuda_ctx->absorbed.clear();
+            cuda_ctx->gdn_hh.clear();
             {
                 static const bool xn_count = getenv("GGML_CUDA_HC_XN_COUNT") != nullptr;
                 if (xn_count && g_hc_xn_count.sites > 0) {
@@ -9035,7 +9121,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 const bool absorbed_gather = node->op == GGML_OP_GET_ROWS && !ggml_cuda_fusion_disabled() &&
                     (ggml_cuda_gdn_absorbs_gather(cgraph, i) || ggml_cuda_conv_absorbs_gather(cgraph, i) ||
                      ggml_cuda_indexer_absorbs_gather(cgraph, i));
-                if (cuda_ctx->mk && !ggml_cuda_is_view_or_noop(node) && !absorbed_gather) {
+                // a PAD whose source the delta product's gated delta net reads itself (NemoChonk): absorbed, run below as nothing
+                const bool absorbed_pad = node->op == GGML_OP_PAD && !ggml_cuda_fusion_disabled() &&
+                    ggml_cuda_gdn_hh_plan(cuda_ctx, cgraph, i);
+                if (cuda_ctx->mk && !ggml_cuda_is_view_or_noop(node) && !absorbed_gather && !absorbed_pad) {
                     // only a unit that can record its task joins the pending ones, and only if none of the nodes it
                     // will cover (the nodes after it that depend on it) conflicts with them; anything else runs after them
                     // the kind of unit it may start, and the operations its following nodes may have
@@ -9251,11 +9340,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 for (int k = i; k < std::min(i + hosted_read_window, cgraph->n_nodes); k++) {
                     ggml_cuda_moe_hosted_flush(*cuda_ctx, cgraph->nodes[k]);
                 }
+                // nothing to run, as an absorbed gather (no unit for the multi-task kernel: the net, its reader, is one)
+                if (absorbed_pad) {
+                    continue;
+                }
+
                 // computed by another kernel (the shared expert's gate, by the hosted MoE block's merge)
                 if (cuda_ctx->absorbed.count(node)) {
                     written(i, i);
                     continue;
                 }
+
 
                 // rows written by the host after the launch (qwen4exp's PLE rows): a kernel waits for them
                 if (ggml_cuda_host_rows_node(*cuda_ctx, node)) {
@@ -10221,6 +10316,16 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, t, until);
             }
         };
+        // the delta product's gated delta net reads its PADs' sources itself (ggml_cuda_gdn_hh_plan): alive until the net,
+        // ggml-alloc would give their memory (dead after the PAD) to the nodes up to it, the net's output included
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_gdn_hh hh;
+            if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && ggml_cuda_gdn_hh_match(cgraph->nodes[i], &hh)) {
+                for (const ggml_tensor * p : { hh.pq, hh.pg, hh.pv }) {
+                    keep(p->src[0], cgraph->nodes[i]);
+                }
+            }
+        }
         // GGML_CUDA_MOE_SHEXP_STREAM=1: the nodes between a hosted MoE block and the first reader of its output
         // (the shared expert) run on a second stream from the block's publication (moe-cache.cu): what the block's kernels
         // read or write meanwhile (glu, the activations, the ids and the routing they come from) is kept alive until that
