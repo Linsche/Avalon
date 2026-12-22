@@ -123,7 +123,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     return s * 0x01010101;
 }
 
-#if defined(GGML_USE_HIP)
+// (all targets since 22 Dec.: MOE4's single decode of IQ3_S on CUDA; integer operations, the same bytes as __vcmpne4 / __vsub4)
 // bytewise negation of the grid word g where its 4 sign bits s4 (bit k for byte k) are set, as Citron (kazuho/citron, MIT,
 // tile_dot.glsl): the bits spread to the bytes' bit 0 by a 24-bit multiply (full rate on RDNA3, a 32-bit one is quarter
 // rate), the mask 0xff per byte as (x << 8) - x, then (g ^ m) + 1 per byte (no grid byte is 0: no carry crosses a byte).
@@ -136,7 +136,6 @@ static __device__ __forceinline__ int ggml_cuda_neg_bytes(const uint32_t g, cons
 static __device__ __forceinline__ uint32_t ggml_cuda_ksigns8(const uint8_t v) {
     return v ^ ((__popc(v) & 1) << 7);
 }
-#endif
 
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
 // MMVQ = mul_mat_vec_q, MMQ = mul_mat_q
@@ -1617,6 +1616,26 @@ static __device__ __forceinline__ float vec_dot_iq6_k_q8_1(
     const int hshift = 4*(ib64%2) + 2*hi;
     const int * q8 = (const int *) bq8_1[ib32].qs;
     int sumi1 = 0, sumi2 = 0;
+#if !defined(GGML_USE_HIP)
+    // NVIDIA: the 6-bit index's value by 4 byte loads from the base grid (L1), the shifted grid (+ 1 on every entry) by a
+    // per-byte add; 16 __byte_perm lookups of 16 before. RTX 3090, the dot alone (L2): 0.051 -> 0.032 ns, the same bits
+    GGML_UNUSED(values1); GGML_UNUSED(values2);
+    const int add1 = (extra & 1) * 0x01010101;
+    const int add2 = ((extra >> 1) & 1) * 0x01010101;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t idx = (((uint32_t) qs[j] >> 4*hi) & 0x0f0f0f0f) | ((((uint32_t) qh[j] >> hshift) & 0x03030303) << 4);
+        const uint32_t lv  = (uint32_t) (uint8_t) iq6nl_values[idx & 0xff] | ((uint32_t) (uint8_t) iq6nl_values[(idx >> 8) & 0xff] << 8) |
+            ((uint32_t) (uint8_t) iq6nl_values[(idx >> 16) & 0xff] << 16) | ((uint32_t) (uint8_t) iq6nl_values[idx >> 24] << 24);
+        const int a = j < 4 ? add1 : add2;
+        const int v = (((int) lv & 0x7f7f7f7f) + a) ^ ((int) lv & 0x80808080);   // + a per byte, no carry
+        if (j < 4) {
+            sumi1 = ggml_cuda_dp4a(v, q8[j], sumi1);
+        } else {
+            sumi2 = ggml_cuda_dp4a(v, q8[j], sumi2);
+        }
+    }
+#else
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int8_t * values = j < 4 ? values1 : values2;
@@ -1633,6 +1652,7 @@ static __device__ __forceinline__ float vec_dot_iq6_k_q8_1(
             sumi2 = ggml_cuda_dp4a((int) v, q8[j], sumi2);
         }
     }
+#endif // !defined(GGML_USE_HIP)
     const float d = __half2float(bq6->d) * __low2float(bq8_1[ib32].ds);
     return d * (bq6->scales[2*ib32]*sumi1 + bq6->scales[2*ib32+1]*sumi2);
 }

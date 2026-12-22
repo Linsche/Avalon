@@ -14,6 +14,13 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc);
 // [base, base + size), when their buffer is freed.
 bool ggml_cuda_head_screen_prepare(const ggml_tensor * w, int device);
 void ggml_cuda_head_screen_release(const void * base, size_t size);
+// GGML_CUDA_HEAD_PRUNE (head-prune.cuh): the 4-bit copy of an LM head, built at load; released with its buffer
+bool ggml_cuda_head_prune_prepare(const ggml_tensor * w, int device);
+void ggml_cuda_head_prune_release(const void * base, size_t size);
+bool ggml_cuda_head_prune_planar(const ggml_tensor * src0);
+void ggml_cuda_head_prune_fix_get(const ggml_tensor * t, void * data, size_t offset, size_t size);
+void ggml_cuda_head_prune_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst);
 
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
@@ -33,7 +40,7 @@ void ggml_cuda_op_mul_mat_vec_q(
 // modulo act_rows without act_ids). act_q8 uses the padded q8_1 layout of quantize_row_q8_1_cuda. groups (optional, from
 // 2 tokens: max_group, the most rows an entry can have): the routed rows of each entry in chunks of at most
 // MOE_GROUP_COLS (moe_group_list), each chunk computed by one warp that decodes the weights once for its rows.
-// GGML_CUDA_MOE4 (on by default on HIP): qwen4exp's MoE block of 1 to 8 tokens in 4 kernels (Citron's), experts on the device
+// GGML_CUDA_MOE4 (on by default; 0 turns it off): qwen4exp's MoE block of 1 to 8 tokens in 4 kernels (Citron's), experts on the device
 struct ggml_cuda_moe4_args {
     const float * x; const void * router; bool router_bf16; const float * shared_router;
     const void * gate; const void * up; ggml_type gu_type; uint64_t gate_nb2, up_nb2;
