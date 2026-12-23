@@ -894,8 +894,9 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     if (GGML_CUDA_CC_IS_RDNA2(cc) && n_experts == 0) {
         static const int64_t blas_min = getenv("GGML_CUDA_RDNA2_BLAS_MIN") ? atoll(getenv("GGML_CUDA_RDNA2_BLAS_MIN")) : 1024;
         // the types whose MMQ loop is written for RDNA2 (mmq-vec-dot.cuh) stay, faster than rocBLAS since (Muse Glimmer,
-        // 6656 x 19968, 2039 tokens: Q4_K 23.1 against 23.5 ms, IQ3_S 20.6 / 23.5, IQ3_XXS 20.4 / 23.4, IQ2_S 22.6 / 23.5)
-        const bool mmq_rdna2 = type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S;
+        // 6656 x 19968, 2039 tokens: Q4_K 23.1 against 23.5 ms, IQ3_S 20.6 / 23.5, IQ3_XXS 20.4 / 23.4, IQ2_S 22.6 / 23.5;
+        // Qwen4-35B-A3B Q8_0, 2285 tokens: ssm_out 4096 x 2048 1.5 / 2.2, the shared expert's gate 0.3 / 0.9, qkv 2.9 / 3.0)
+        const bool mmq_rdna2 = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S;
         if (blas_min > 0 && ne11 >= blas_min && !mmq_rdna2) {
             return false;
         }
