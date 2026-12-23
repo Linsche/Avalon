@@ -52,6 +52,8 @@ everything else in this README describes the original. This fork adds:
   tokens, loads the activations once for several rows and reads the IQ types' grids from shared memory. Muse Glimmer: a
   step with 4 draft tokens 71 -> 50 ms, 38 -> 46 t/s; 32 t/s before with drafts of up to 15 tokens. Without a draft 3 %
   (IQ2_S, IQ3_S). The perplexity in steps of 5 tokens stays within its error (6.749 / 6.754).
+  Q8_0 with long rows and few of them takes it too, with one token as well: the hyper-connection products of 8,192 x 256
+  12.6 -> 7.3 us, a step of Qwen4-35B-A3B Q8_0 with 2 draft tokens 22.4 -> 22.05 ms (1.7 %).
   `GGML_CUDA_MMVQ_TOK=0` turns it off.
 - **Qwen4-35B-A3B extras.** The original loads Qwen4 itself since
   [#100](https://github.com/freriadoc/Avalon/pull/100), see [Qwen4-35B-A3B](#qwen4-35b-a3b); its loading code replaced

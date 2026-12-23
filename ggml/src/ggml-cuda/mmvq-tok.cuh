@@ -16,7 +16,7 @@
 
 static constexpr __host__ __device__ bool mmvq_tok_type(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS ||
-           type == GGML_TYPE_IQ2_S;
+           type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q8_0;
 }
 
 // the weights as bytes in v; the dot product: ds.x*(a0*d0 + a1*d1) - b*ds.y, d0 / d1 the sums of v[0..3] / v[4..7]
@@ -95,6 +95,13 @@ static __device__ __forceinline__ void mmvq_tok_load(const char * __restrict__ v
         o.sc    = sc;
         o.signs = m;
         o.dm    = mmvq_tok_u32(&b->dm);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        const block_q8_0 * b = (const block_q8_0 *) vrow + sb;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            o.q[k] = mmvq_tok_u32(b->qs + 4*k);
+        }
+        o.dm = *(const uint16_t *) &b->d;
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
         const block_iq3_s * b = (const block_iq3_s *) vrow + kb;
         o.q[0]  = mmvq_tok_u32(b->qs + 8*s + 0);
@@ -145,7 +152,14 @@ static __device__ __forceinline__ void mmvq_tok_decode(const mmvq_tok_raw & r, c
     memcpy(&hd, &d16, sizeof(hd));
     const float d = __half2float(hd);
     o.b = 0.0f;
-    if constexpr (type == GGML_TYPE_IQ3_S) {
+    if constexpr (type == GGML_TYPE_Q8_0) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            o.v[k] = r.q[k];
+        }
+        o.a0 = d;
+        o.a1 = d;
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const uint32_t q = (r.q[k/4] >> (8*(k % 4))) & 0xFF;
@@ -271,8 +285,8 @@ mmvq_tok_raw raw[R][has_gate ? 2 : 1];
 // fusion: none, or a SwiGLU gate (without biases), its result as q8_1 blocks too (fusion.q8_dst, as mul_mat_vec_q)
 template <ggml_type type, int ncols, int R, bool has_gate>
 __launch_bounds__(128, 1)
-static __global__ void mul_mat_vec_q_tok(const void * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
-        const int ncols_x, const int nrows, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+static __global__ void mul_mat_vec_q_tok(const void * __restrict__ vx_arg, const block_q8_1 * __restrict__ y, float * __restrict__ dst_arg,
+        const int ncols_x, const int nrows, const int stride_row_x, const int stride_col_y, const int stride_col_dst_arg,
         const ggml_cuda_mm_fusion_args_device fusion) {
     static_assert(QK8_1 % R == 0, "rows a wave");
     constexpr int grid_words = mmvq_tok_grid_words<type>();
@@ -282,9 +296,26 @@ static __global__ void mul_mat_vec_q_tok(const void * __restrict__ vx, const blo
         __syncthreads();
     }
     const int lane = threadIdx.x % 32;
-    const int row0 = R*(4*blockIdx.x + threadIdx.x / 32);
+    int row0 = R*(4*blockIdx.x + threadIdx.x / 32);
     if (row0 >= nrows) {
         return;
+    }
+    const void * vx = vx_arg;
+    float * dst = dst_arg;
+    int stride_col_dst = stride_col_dst_arg;
+    if constexpr (R == 1 && !has_gate) {
+        // several matrices in one launch (ggml_cuda_mul_mat_vec_q_multi): the row selects the matrix
+        if (fusion.multi_n > 0) {
+            int m = 0;
+            while (m + 1 < fusion.multi_n && (uint32_t) row0 >= fusion.multi_row_end[m]) {
+                m++;
+            }
+            const int shift = m > 0 ? (int) fusion.multi_row_end[m - 1] : 0;
+            vx  = fusion.multi_x[m];
+            dst = fusion.multi_dst[m];
+            stride_col_dst = (int) fusion.multi_row_end[m] - shift;
+            row0 -= shift;
+        }
     }
     float sx[R][ncols];
     float sg[R][ncols];
@@ -351,7 +382,13 @@ static bool mmvq_tok_launch(const void * vx, const void * vy, const ggml_cuda_mm
         cudaStream_t stream) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_MMVQ_TOK"); return e == nullptr || atoi(e) != 0; }();
     const bool gate = fusion.gate != nullptr;
-    if (!on || fusion.multi_n > 0 || fusion.shared_up || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale ||
+    // Q8_0: long rows only (us at 3 columns, before / now: 10240 x 320 14.6 / 8.0, 8192 x 256 12.6 / 7.3, 4096 x 2048 15.9 /
+    // 11.8; equal where the memory is the limit)
+    constexpr bool q8 = type == GGML_TYPE_Q8_0;
+    if (q8 && (gate || ncols_x < 4096 || nrows > 2048)) {
+        return false;
+    }
+    if (!on || (fusion.multi_n > 0 && !(q8 && nrows <= 1024)) || fusion.shared_up || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale ||
             (gate && fusion.glu_op != GGML_GLU_OP_SWIGLU) || (!gate && fusion.q8_dst)) {
         return false;
     }
@@ -363,11 +400,16 @@ static bool mmvq_tok_launch(const void * vx, const void * vy, const ggml_cuda_mm
         ggml_cuda_kernel_launch(mul_mat_vec_q_tok<type, ncols, R, G>, launch_params, vx, (const block_q8_1 *) vy, dst,
                 ncols_x, nrows, stride_row_x, stride_col_y, stride_col_dst, fusion);
     };
-    if (gate) {
+    if constexpr (q8) {
+        if (nrows <= 1024) {
+            launch(std::integral_constant<int, 1>{}, std::false_type{});
+            return true;
+        }
+    } else if (gate) {
         launch(std::integral_constant<int, 2>{}, std::true_type{});
         return true;
     }
-    if constexpr (ncols >= 3) {
+    if constexpr (ncols >= 3 && !q8) {
         // 4 rows a wave: long rows only (5 columns, us, 2 / 4 rows: 19968 x 6656 IQ3_S 212 / 148, 6656 x 256 Q4_K 11 / 16)
         if (nrows >= 1024) {
             launch(std::integral_constant<int, 4>{}, std::false_type{});

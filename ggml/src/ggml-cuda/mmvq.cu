@@ -3120,8 +3120,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
-            // one column: the types whose grid lookups limit the generic kernel
-            if constexpr (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S) {
+            // one column: the types whose grid lookups limit the generic kernel, and long rows of Q8_0
+            if constexpr (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_Q8_0) {
                 if ((type == GGML_TYPE_IQ2_S || !mmvq_has_existing_fusion(fusion)) && tok_launch(std::integral_constant<int, 1>{})) {
                     break;
                 }
