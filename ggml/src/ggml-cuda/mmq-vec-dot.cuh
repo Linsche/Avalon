@@ -7,6 +7,15 @@ using namespace ggml_cuda_mma;
 
 #include "mmq.cuh"
 
+#if defined(RDNA2)
+// the first product of a sum: no accumulator to clear before it
+static __device__ __forceinline__ int mmq_dp4a_first(const int a, const int b) {
+    int c;
+    asm("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(c) : "v"(a), "v"(b));
+    return c;
+}
+#endif // defined(RDNA2)
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1_dp4a(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -118,6 +127,48 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const float * x_df = (const float *) x_qs + txs.qs;
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
+
+#if defined(RDNA2)
+    // the same sums in the same order: one opaque base index per row and column, moved once per step (else an address
+    // addition before each shared memory read), and the first product of a sum without an accumulator to clear
+    static_assert(VDR_Q8_0_Q8_1_MMQ == QI8_0 && QI8_0 == QI8_1, "one scale per sum");
+    constexpr int ni = I / warp_size;
+    constexpr int nj = J / nwarps;
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < MMQ_TILE_NE_K; k += QI8_0) {
+        int ixq[ni], iyq[nj];
+        float dx[ni], dy[nj];
+#pragma unroll
+        for (int i1 = 0; i1 < ni; ++i1) {
+            const int i = i1*warp_size + threadIdx.x;
+            ixq[i1] = i*(2*MMQ_TILE_NE_K + 1) + k00 + k;
+            asm volatile("" : "+v"(ixq[i1]));
+            dx[i1] = x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + (k00 + k)/QI8_0];
+        }
+#pragma unroll
+        for (int j1 = 0; j1 < nj; ++j1) {
+            const int j = j1*nwarps + threadIdx.y;
+            iyq[j1] = j*MMQ_TILE_Y_K + k;
+            asm volatile("" : "+v"(iyq[j1]));
+            dy[j1] = y_df[j*MMQ_TILE_Y_K + k/QI8_1];
+        }
+#pragma unroll
+        for (int j1 = 0; j1 < nj; ++j1) {
+#pragma unroll
+            for (int i1 = 0; i1 < ni; ++i1) {
+                const int * v = &x_qs[ixq[i1]];
+                const int * u = &y_qs[iyq[j1]];
+                int sumi = mmq_dp4a_first(v[0], u[0]);
+#pragma unroll
+                for (int l = 1; l < QI8_0; ++l) {
+                    sumi = ggml_cuda_dp4a(v[l], u[l], sumi);
+                }
+                sum[j1*ni + i1] += dx[i1]*dy[j1] * ((float) sumi);
+            }
+        }
+    }
+    return;
+#endif // defined(RDNA2)
 
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += VDR_Q8_0_Q8_1_MMQ) {
@@ -454,6 +505,55 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const float * x_df = (const float *) x_qs + txs.qs;
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
+
+#if defined(RDNA2)
+    // as the q8_0 one, with a scale per 16 values
+    static_assert(QI8_0 == QI8_1, "one y scale per sum");
+    constexpr int ni = I / warp_size;
+    constexpr int nj = J / nwarps;
+    constexpr int nh = QI8_0/2;
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < MMQ_TILE_NE_K; k += QI8_0) {
+        int ixq[ni], iyq[nj];
+        float dx[ni][2], dy[nj];
+#pragma unroll
+        for (int i1 = 0; i1 < ni; ++i1) {
+            const int i = i1*warp_size + threadIdx.x;
+            ixq[i1] = i*(2*MMQ_TILE_NE_K + 1) + k00 + k;
+            asm volatile("" : "+v"(ixq[i1]));
+            const float * d = &x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + (k00 + k)/nh];
+            dx[i1][0] = d[0];
+            dx[i1][1] = d[1];
+        }
+#pragma unroll
+        for (int j1 = 0; j1 < nj; ++j1) {
+            const int j = j1*nwarps + threadIdx.y;
+            iyq[j1] = j*MMQ_TILE_Y_K + k;
+            asm volatile("" : "+v"(iyq[j1]));
+            dy[j1] = y_df[j*MMQ_TILE_Y_K + k/QI8_1];
+        }
+#pragma unroll
+        for (int j1 = 0; j1 < nj; ++j1) {
+#pragma unroll
+            for (int i1 = 0; i1 < ni; ++i1) {
+                float sumf = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int * v = &x_qs[ixq[i1] + h*nh];
+                    const int * u = &y_qs[iyq[j1] + h*nh];
+                    int sumi = mmq_dp4a_first(v[0], u[0]);
+#pragma unroll
+                    for (int l = 1; l < nh; ++l) {
+                        sumi = ggml_cuda_dp4a(v[l], u[l], sumi);
+                    }
+                    sumf += dx[i1][h]*sumi;
+                }
+                sum[j1*ni + i1] += dy[j1]*sumf;
+            }
+        }
+    }
+    return;
+#endif // defined(RDNA2)
 
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
@@ -918,6 +1018,65 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * x_sc = (const int   *) x_dm + txs.dm;
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
+
+#if defined(RDNA2)
+    // the same sums as below: base indices moved once per step and no accumulator to clear (see the q8_0 one), the scale
+    // (6 bits) times the sum (17 bits) by the 24 bit product, a 32 bit one runs at a quarter of the rate
+    constexpr int ni  = I / warp_size;
+    constexpr int nj  = J / nwarps;
+    constexpr int nks = QR4_K*VDR_Q4_K_Q8_1_MMQ;   // k per step: two subblocks of 32 values
+    static_assert(QR4_K == 2 && VDR_Q4_K_Q8_1_MMQ == QI8_1, "one scale per sum");
+#pragma clang loop unroll(disable)
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += nks) {
+        const int k0 = k00 + k01;
+        int    ixq[ni], iyq[nj];
+        int    sc[ni][2];
+        float  mn[ni][2];
+        float2 dm[ni], ds[nj][2];
+#pragma unroll
+        for (int i1 = 0; i1 < ni; ++i1) {
+            const int i = i1*warp_size + threadIdx.x;
+            ixq[i1] = i*(MMQ_TILE_NE_K + 1) + k0/2;
+            asm volatile("" : "+v"(ixq[i1]));
+            const uint8_t * scp = (const uint8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k0/32] + 2*(k01/16);
+            sc[i1][0] = scp[0];
+            sc[i1][1] = scp[1];
+            mn[i1][0] = scp[8];
+            mn[i1][1] = scp[9];
+            dm[i1] = __half22float2(x_dm[i]);
+        }
+#pragma unroll
+        for (int j1 = 0; j1 < nj; ++j1) {
+            const int j = j1*nwarps + threadIdx.y;
+            iyq[j1] = j*MMQ_TILE_Y_K + k01;
+            asm volatile("" : "+v"(iyq[j1]));
+            ds[j1][0] = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1 + 0]);
+            ds[j1][1] = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1 + 1]);
+        }
+#pragma unroll
+        for (int j1 = 0; j1 < nj; ++j1) {
+#pragma unroll
+            for (int i1 = 0; i1 < ni; ++i1) {
+                const int * v = &x_qs[ixq[i1]];
+                float sumf_d = 0.0f;
+                float sumf_m = 0.0f;
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    const int * u = &y_qs[iyq[j1] + b*QI8_1];
+                    int sumi = mmq_dp4a_first((v[0] >> (4*b)) & 0x0F0F0F0F, u[0]);
+#pragma unroll
+                    for (int l = 1; l < QI8_1; ++l) {
+                        sumi = ggml_cuda_dp4a((v[l] >> (4*b)) & 0x0F0F0F0F, u[l], sumi);
+                    }
+                    sumf_d += ds[j1][b].x * (float) __mul24(sc[i1][b], sumi);
+                    sumf_m += ds[j1][b].y * mn[i1][b];
+                }
+                sum[j1*ni + i1] += dm[i1].x*sumf_d - dm[i1].y*sumf_m;
+            }
+        }
+    }
+    return;
+#endif // defined(RDNA2)
 
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {

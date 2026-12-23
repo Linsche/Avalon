@@ -1732,11 +1732,16 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             // the sign masks and the bytewise negation of vec_dot_iq2_s_q8_1 (no emulated __vcmpne4 / __vsub4)
             const uint32_t sb = signs_packed_8[l];
+#if defined(RDNA2)
+            const int grid_l = ggml_cuda_neg_bytes(grid_pos[0], sb);        // the same bytes
+            const int grid_h = ggml_cuda_neg_bytes(grid_pos[1], sb >> 4);
+#else
             const uint32_t signs0 = (((sb & 0x0F) * 0x00204081u) & 0x01010101u) * 0xFFu;
             const uint32_t signs1 = (((sb >>   4) * 0x00204081u) & 0x01010101u) * 0xFFu;
 
             const int grid_l = (grid_pos[0] ^ signs0) + (signs0 & 0x01010101u);
             const int grid_h = (grid_pos[1] ^ signs1) + (signs1 & 0x01010101u);
+#endif // defined(RDNA2)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1796,6 +1801,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int l = 0; l < QR3_XXS; ++l) {
             const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
+#if defined(RDNA2)
+            const uint32_t signs = ggml_cuda_ksigns8((aux32 >> (7*l)) & 0x7F);
+            const int grid_l = ggml_cuda_neg_bytes(grid_pos.x, signs);        // the same bytes
+            const int grid_h = ggml_cuda_neg_bytes(grid_pos.y, signs >> 4);
+#else
             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1803,6 +1813,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // defined(RDNA2)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1867,11 +1878,16 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
                 iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 
+#if defined(RDNA2)
+            const int grid_l = ggml_cuda_neg_bytes(grid_pos.x, signs_packed_8[l]);        // the same bytes
+            const int grid_h = ggml_cuda_neg_bytes(grid_pos.y, signs_packed_8[l] >> 4);
+#else
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
 
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // defined(RDNA2)
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;

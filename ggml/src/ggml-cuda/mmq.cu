@@ -479,7 +479,12 @@ void ggml_cuda_mul_mat_q(
 
         int ntiles_J_best = INT_MAX;
 
-        for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+        // RDNA2: tiles of 128 columns (Q4_K) for a dense matrix only, an expert's rows do not fill them
+        // GGML_CUDA_RDNA2_MMQ_J=N: the widest (64: before)
+        static const int j_rdna2 = getenv("GGML_CUDA_RDNA2_MMQ_J") ? std::max(8, atoi(getenv("GGML_CUDA_RDNA2_MMQ_J"))) : 128;
+        const int J_max = GGML_CUDA_CC_IS_RDNA2(cc) ? (ids ? 64 : std::min(128, j_rdna2)) : 128;
+
+        for (int J = 8; J <= J_max && ntiles_J_best > 1; J += 8) {
             const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
             if (config.type == GGML_TYPE_COUNT) {
                 continue;
@@ -888,7 +893,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     // 26k prefill: 729 -> 780 t/s, the same answers). GGML_CUDA_RDNA2_BLAS_MIN=N: from N columns (0: never)
     if (GGML_CUDA_CC_IS_RDNA2(cc) && n_experts == 0) {
         static const int64_t blas_min = getenv("GGML_CUDA_RDNA2_BLAS_MIN") ? atoll(getenv("GGML_CUDA_RDNA2_BLAS_MIN")) : 1024;
-        if (blas_min > 0 && ne11 >= blas_min) {
+        // the types whose MMQ loop is written for RDNA2 (mmq-vec-dot.cuh) stay, faster than rocBLAS since (Muse Glimmer,
+        // 6656 x 19968, 2039 tokens: Q4_K 23.1 against 23.5 ms, IQ3_S 20.6 / 23.5, IQ3_XXS 20.4 / 23.4, IQ2_S 22.6 / 23.5)
+        const bool mmq_rdna2 = type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S;
+        if (blas_min > 0 && ne11 >= blas_min && !mmq_rdna2) {
             return false;
         }
     }
@@ -959,7 +967,8 @@ static __global__ void k_moe_sum_first_rows(const int32_t * __restrict__ ids, co
 static int mmq_pick_J(ggml_type type, int64_t ncols_opt, bool fallback, int cc, size_t smpbo, ggml_prec prec_src1,
         bool summed = false) {
     int J_best = 0, ntiles_J_best = INT_MAX;
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    const int J_max = GGML_CUDA_CC_IS_RDNA2(cc) ? 64 : 128;   // experts: see ggml_cuda_mul_mat_q
+    for (int J = 8; J <= J_max && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(config, cc, summed) > smpbo) {
             continue;
