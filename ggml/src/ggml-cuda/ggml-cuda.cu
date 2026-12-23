@@ -2816,10 +2816,13 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_get_path(const ggml_tensor * src
     }
     // RDNA2: a wide matrix of more inputs than outputs by MMQ whatever the batch, rocBLAS is slow for that shape (RX 6800,
     // Muse Glimmer's ffn_down 19968 -> 6656, 2039 tokens: iq3_s 43.9 -> 23.7 ms, q4_K 44.3 -> 30.4 ms;
-    // Qwen3.8's hc down 10240 -> 320, 2238 tokens: 1.2 -> 0.8 ms; its ssm_out 6144 -> 2560 stays, 3.1 against 4.7 ms)
+    // Qwen3.8's hc down 10240 -> 320, 2238 tokens: 1.2 -> 0.8 ms; its ssm_out 6144 -> 2560 stays, 3.1 against 4.7 ms).
+    // Q6_K with its RDNA2 loop: every matrix with no more outputs than inputs (Qwen3.8, 4096 tokens: ssm_out 3.5 -> 3.2 ms,
+    // attn_k 2560 -> 512 0.6 -> 0.3 ms; the wide qkv 2560 -> 10240 stays, 5.0 against 5.3 ms)
     // GGML_CUDA_RDNA2_MMQ_WIDE=N: from N inputs (0: never)
     static const int64_t mmq_wide = getenv("GGML_CUDA_RDNA2_MMQ_WIDE") ? atoll(getenv("GGML_CUDA_RDNA2_MMQ_WIDE")) : 8192;
-    if (GGML_CUDA_CC_IS_RDNA2(cc) && mmq_wide > 0 && src0->ne[0] >= mmq_wide && src0->ne[0] > src0->ne[1] &&
+    if (GGML_CUDA_CC_IS_RDNA2(cc) && mmq_wide > 0 && src0->ne[0] > src0->ne[1] &&
+            (src0->ne[0] >= mmq_wide || src0->type == GGML_TYPE_Q6_K) &&
             ggml_cuda_should_use_mmq(src0->type, cc, /*ne11 =*/ 1, /*n_experts =*/ 0)) {
         return GGML_CUDA_MM_MMQ;
     }

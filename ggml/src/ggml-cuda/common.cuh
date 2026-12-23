@@ -1405,7 +1405,9 @@ struct ggml_cuda_graph {
     std::vector<std::pair<void *, size_t>> rescue_mem;
 
     bool is_enabled() const {
-        static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
+        // the node timing synchronizes the stream, not permitted during a capture
+        static const bool disable_cuda_graphs_due_to_env = getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr ||
+            (getenv("GGML_CUDA_NODE_TIMING") != nullptr && atoi(getenv("GGML_CUDA_NODE_TIMING")) != 0);
         return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env);
     }
 #endif

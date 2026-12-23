@@ -40,14 +40,13 @@ everything else in this README describes the original. This fork adds:
     `GGML_CUDA_RDNA2_F16_ACC32=0` turn these off).
   - Read-ahead of the PLE rows for the next batch of a prompt.
   - The int8 matrix product (MMQ) with inner loops written for RDNA2: no 32-bit multiplications (a quarter of the rate
-    there), no accumulators to clear, one address per row and step. Q4_K 15 % faster, 28 % with its new tiles of 128
-    columns (large batches; `GGML_CUDA_RDNA2_MMQ_J=64` turns them off), IQ3_S 12 %, IQ2_S 11 %, IQ3_XXS 9 %; the
-    perplexity is the same to the last digit.
-  - These four types and Q8_0 no longer go to rocBLAS in a large batch. Qwen4-35B-A3B, prompts of ~4,600 tokens: Q8_0
-    1,870 -> 2,040 t/s, ISTA's Q4_K_S (its dense matrices are Q8_0) 1,900 -> 2,090 t/s; perplexity within its error (Qwen4
-    5.799 -> 5.795, Qwen3.8 2.218 -> 2.216).
+    there), no accumulators to clear, one address per row and step, steps of 32 values so that the registers suffice.
+    Q6_K 48 % faster, Q5_K 31 %, Q4_K 28 %, IQ3_S 12 %, IQ2_S 11 %, IQ3_XXS 9 %.
+  - These types and Q8_0 no longer go to rocBLAS in a large batch (Q6_K only where a matrix has more outputs than
+    inputs). Qwen4-35B-A3B, prompts of ~4,600 tokens: Q8_0 1,870 -> 2,040 t/s, ISTA's Q4_K_S (its dense matrices are
+    Q8_0) 1,900 -> 2,090 t/s. The perplexity stays within its error on every text measured.
   - For the other types, matrices of 8,192 inputs and more with fewer outputs by MMQ too, rocBLAS is slow for that shape
-    (`GGML_CUDA_RDNA2_MMQ_WIDE=0` turns it off).
+    (`GGML_CUDA_RDNA2_MMQ_WIDE=0` turns this and the Q6_K rule off).
 - **Qwen4-35B-A3B extras.** The original loads Qwen4 itself since
   [#100](https://github.com/freriadoc/Avalon/pull/100), see [Qwen4-35B-A3B](#qwen4-35b-a3b); its loading code replaced
   ours. On top of it this fork has:
