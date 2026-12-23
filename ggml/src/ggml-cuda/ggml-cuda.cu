@@ -462,9 +462,14 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
 // The prompt's expert ring (GGML_CUDA_MOE_RING_PREFILL, MiB of the zones the scheduler borrows) on NVIDIA by default: the
 // MoE blocks of a prompt hosted, their experts streamed through the ring and read in place from the cache, gate and up
 // grouped (every RTX 4090 measurement of the 8th and 9th of November ran with 900). An explicit value is kept, 0 turns it off.
+//
+// GGML_ALLOC_PLAN_REORDER_REL (ggml-alloc.c) on NVIDIA by default: a new prompt size of a known graph structure placed in one
+// pass from an earlier plan's order (RTX 3090, Qwen4 UD-Q3_K_XL, a 40k prompt's two ubatches: 2 x ~95 ms of plan -> 2 x 4 ms,
+// TTFT 5.94 -> 5.75 s, same placed size). An explicit value is kept, 0 turns it off.
 __attribute__((constructor)) static void ggml_cuda_set_module_loading() {
     setenv("CUDA_MODULE_LOADING", "EAGER", /*overwrite =*/ 0);
     setenv("GGML_CUDA_MOE_RING_PREFILL", "900", /*overwrite =*/ 0);
+    setenv("GGML_ALLOC_PLAN_REORDER_REL", "1", /*overwrite =*/ 0);
 }
 #endif
 
@@ -6705,6 +6710,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_get_op_params_i32(node, 1) == 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && rows_ok(node) && rows_ok(gate) &&
             rows_ok(up) && node->ne[1] > 1 && node->ne[2] > MMVQ_MAX_BATCH_SIZE && ggml_is_quantized(down->src[0]->type) &&
             ggml_cuda_should_use_mmq(down->src[0]->type, cc, node->ne[2], down->src[0]->ne[2]);
+        // nor may the down's output or scratch lie over gate or up, which its quantization still reads (graph_optimize keeps
+        // them alive until the down; a placement it could not decide is refused here and the swiglu computed as before)
+        if (ok) {
+            const char * g_lo = (const char *) gate->data, * u_lo = (const char *) up->data;
+            ok = !ggml_cuda_node_writes_into(down, g_lo, g_lo + ggml_nbytes(gate), u_lo, u_lo + ggml_nbytes(up));
+        }
         for (int k = j + 1; ok && k < cgraph->n_nodes; k++) {   // the down its only reader
             const ggml_tensor * t = cgraph->nodes[k];
             for (int s = 0; s < GGML_MAX_SRC && ok; s++) {
@@ -11364,6 +11375,42 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     }
+
+#if !defined(GGML_USE_HIP)
+    // GGML_CUDA_MOE_GLU_Q8: the down's quantization reads gate and up (ggml_cuda_mmq_set_glu), which the allocator sees dead
+    // once the swiglu has run: alive until the down, also when they were computed in an earlier split (the expert cache
+    // splits the graph at the gate / up products). Without it ggml-alloc gave their memory to the down's scratch and
+    // output, the quantization wrote its q8 rows over the gate rows it had still to read (RTX 3090, Qwen4 UD-Q3_K_XL, a
+    // prompt of 30 005 tokens: NaN from the first layer's MoE on, an illegal address in MOE4's plan)
+    if (params->add_alloc_dep && !disable_fusion &&
+            (!getenv("GGML_CUDA_MOE_GLU_Q8") || atoi(getenv("GGML_CUDA_MOE_GLU_Q8")) != 0)) {
+        std::unordered_set<const ggml_tensor *> computed;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            computed.insert(cgraph->nodes[i]);
+        }
+        for (int i = 0; i + 1 < cgraph->n_nodes; i++) {
+            ggml_tensor * glu = cgraph->nodes[i];
+            if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[2] != nullptr || !glu->src[0] || !glu->src[1]) {
+                continue;
+            }
+            int j = i + 1;
+            while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                j++;
+            }
+            ggml_tensor * down = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+            if (!down || down->op != GGML_OP_MUL_MAT_ID || down->src[1] != glu) {
+                continue;
+            }
+            for (ggml_tensor * t : { glu->src[0], glu->src[1] }) {
+                const ggml_tensor * base = t->view_src ? t->view_src : t;
+                if (computed.count(base) || (base->op != GGML_OP_NONE && base->buffer == nullptr && base->data == nullptr &&
+                                             !(base->flags & GGML_TENSOR_FLAG_INPUT))) {
+                    params->add_alloc_dep(params->user_data, t, down);
+                }
+            }
+        }
+    }
+#endif // !defined(GGML_USE_HIP)
 
     static const bool moe_by_groups = (getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0) ||
                                       (getenv("GGML_CUDA_MOE_GROUPED") && atoi(getenv("GGML_CUDA_MOE_GROUPED")) > 0);

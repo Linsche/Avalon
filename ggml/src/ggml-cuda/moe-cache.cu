@@ -4,6 +4,24 @@
 
 #include "moe-cache.cuh"
 
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(GGML_USE_HIP)
+// MSVC host compiler has no GCC __atomic builtins; on x86 a volatile access plus a compiler barrier is acquire/release
+#include <intrin.h>
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+template <typename T> static inline T __atomic_load_n(const T * p, int) {
+    const T v = *(const volatile T *) p; _ReadWriteBarrier(); return v;
+}
+template <typename T, typename V> static inline void __atomic_store_n(T * p, V v, int) {
+    _ReadWriteBarrier(); *(volatile T *) p = (T) v; _ReadWriteBarrier();
+}
+static inline int __atomic_add_fetch(int * p, int v, int) {
+    return _InterlockedExchangeAdd((volatile long *) p, v) + v;
+}
+#endif
+
 #if defined(GGML_USE_MUSA)
 
 extern "C" size_t ggml_moe_cache_trim(int device) {
@@ -12118,6 +12136,37 @@ static bool moe_hosted_cost(void * session_ptr, double * copy_bytes_per_us, doub
         return false;   // no hosted block yet: the scheduler keeps its default
     }
     *copy_bytes_per_us = st->pcie_bytes_per_us;
+#if !defined(GGML_USE_HIP)
+    // NVIDIA: the prefetch reads the experts the cache holds in place and copies the others; the scheduler counts the
+    // whole tensors. With pools that can hold the model's experts (an RTX 3090 and UD-Q3_K_XL: 20 GiB of pools for 15 GiB
+    // of experts, 6 % of them copied by the prefetch), the copy is the share the pools cannot hold, at least 2 %: the
+    // prefetch then takes every block it can (twice as many rows as experts), the hosted path the smaller ones. 3090,
+    // prompts of 94 / 216 tokens: 0.217 / 0.353 s hosted, 0.166 / 0.178 prefetched. GGML_CUDA_MOE_HOSTED_RESIDENT=0: the
+    // whole tensors (before)
+    {
+        static const bool resident = !getenv("GGML_CUDA_MOE_HOSTED_RESIDENT") || atoi(getenv("GGML_CUDA_MOE_HOSTED_RESIDENT")) != 0;
+        size_t total = 0;
+        if (resident) {
+            std::lock_guard<std::mutex> ram_lock(g_ram_plan_mu);
+            total = g_ram_plan.total;
+        }
+        if (total > 0) {
+            size_t cap = 0;
+            {
+                std::lock_guard<std::mutex> lock(session->mu);
+                for (const auto & d : session->devices) {
+                    if (!d) {
+                        continue;
+                    }
+                    for (const auto & pool : d->pools) {
+                        cap += (size_t) pool->n_slots * pool->expert_size;
+                    }
+                }
+            }
+            *copy_bytes_per_us /= std::max(0.02, 1.0 - (double) cap / (double) total);
+        }
+    }
+#endif
     *fixed_us = moe_hosted_fit_fixed_us;
     *row_us = moe_hosted_fit_row_us * (st->cpu_scale.load() / moe_hosted_fit_scale) *
               (moe_split_cpu_fit_threads / std::max(1, st->n_threads));
