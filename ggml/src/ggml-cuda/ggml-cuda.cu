@@ -2814,6 +2814,15 @@ static ggml_cuda_mul_mat_path ggml_cuda_mul_mat_get_path(const ggml_tensor * src
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         return GGML_CUDA_MM_MMQ;
     }
+    // RDNA2: a wide matrix of more inputs than outputs by MMQ whatever the batch, rocBLAS is slow for that shape (RX 6800,
+    // Muse Glimmer's ffn_down 19968 -> 6656, 2039 tokens: iq3_s 43.9 -> 23.7 ms, q4_K 44.3 -> 30.4 ms;
+    // Qwen3.8's hc down 10240 -> 320, 2238 tokens: 1.2 -> 0.8 ms; its ssm_out 6144 -> 2560 stays, 3.1 against 4.7 ms)
+    // GGML_CUDA_RDNA2_MMQ_WIDE=N: from N inputs (0: never)
+    static const int64_t mmq_wide = getenv("GGML_CUDA_RDNA2_MMQ_WIDE") ? atoll(getenv("GGML_CUDA_RDNA2_MMQ_WIDE")) : 8192;
+    if (GGML_CUDA_CC_IS_RDNA2(cc) && mmq_wide > 0 && src0->ne[0] >= mmq_wide && src0->ne[0] > src0->ne[1] &&
+            ggml_cuda_should_use_mmq(src0->type, cc, /*ne11 =*/ 1, /*n_experts =*/ 0)) {
+        return GGML_CUDA_MM_MMQ;
+    }
     // a quantized view with a row stride (qwen4exp's MTP eh_proj halves) of a type cuBLAS cannot convert as such: MMQ,
     // which reads the stride (RDNA2 sends a prompt batch's dense products to rocBLAS otherwise)
     if (ggml_is_quantized(src0->type) && !ggml_is_contiguous(src0) && ggml_get_to_fp16_nc_cuda(src0->type) == nullptr &&
@@ -9381,8 +9390,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 nt_acc.clear();
             }
-            const bool nt = nt_on && graph_tokens >= nt_min;
-            nt_tokens = graph_tokens;
+            // a graph without either op (or a transposed query): the widest product's columns
+            int64_t nt_graph = graph_tokens;
+            for (int i = 0; nt_on && i < cgraph->n_nodes; i++) {
+                if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+                    nt_graph = std::max(nt_graph, cgraph->nodes[i]->src[1]->ne[1]);
+                }
+            }
+            const bool nt = nt_on && nt_graph >= nt_min;
+            nt_tokens = nt_graph;
             int64_t nt_t0 = 0;
             if (nt) {
                 CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
@@ -9413,7 +9429,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID && n->op != GGML_OP_FLASH_ATTN_EXT) {
                             continue;
                         }
-                        key += std::string(" ") + ggml_op_name(n->op) + " " + n->src[0]->name + ":" + ggml_type_name(n->src[0]->type);
+                        key += std::string(" ") + ggml_op_name(n->op) + " ";
+                        for (const char * c = n->src[0]->name; *c; c++) {   // the layers together
+                            if (*c < '0' || *c > '9') {
+                                key += *c;
+                            }
+                        }
+                        key += std::string(":") + ggml_type_name(n->src[0]->type);
                         key += " [" + std::to_string(n->src[0]->ne[0]) + "," + std::to_string(n->src[0]->ne[1]) + "," + std::to_string(n->src[0]->ne[2]) + "]";
                         key += " x " + std::string(ggml_type_name(n->src[1]->type)) + " [" + std::to_string(n->src[1]->ne[0]) + "," + std::to_string(n->src[1]->ne[2]) + "]";
                     }
