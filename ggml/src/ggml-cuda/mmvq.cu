@@ -5,6 +5,7 @@
 #include "vecdotq.cuh"
 #include "head-screen.cuh"
 #include "head-prune.cuh"
+#include "mmvq-tok.cuh"
 
 #include <atomic>
 #include <climits>
@@ -3029,6 +3030,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    // RDNA2: weights unpacked once for every column, activations loaded once for several rows (mmvq-tok.cuh)
+    const auto tok_launch = [&](auto c_tag) {
+#if defined(GGML_USE_HIP)
+        if constexpr (mmvq_tok_type(type)) {
+            return GGML_CUDA_CC_IS_RDNA2(cc) && warp_size == 32 && !has_ids && nchannels_dst == 1 && nsamples_dst == 1 &&
+                mmvq_tok_launch<type, decltype(c_tag)::value>(vx, vy, fusion, dst, ncols_x, nrows_x, stride_row_x, stride_col_y,
+                                                              stride_col_dst, stream);
+        }
+#endif // defined(GGML_USE_HIP)
+        GGML_UNUSED(c_tag);
+        return false;
+    };
+
     // 2 - 8 columns, Q8_0 on RDNA3: 4 warps a block (halve_iters) or 1, by the shape. 4 warps for few rows of K >= 2048
     // (1024 rows at most: 1-warp blocks keep too few loads in flight; the shared expert's gate / up) and, at 2 - 4
     // columns, for a long row (K >= 5120); 1 warp otherwise: a short row (the shared expert's down, K 640: a 4-warp block
@@ -3045,6 +3059,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // rows: +1 to +13 %).  The other HIP tables (RDNA2, RDNA4, GCN) are unchanged.
     const auto launch_cols = [&](auto c_tag) {
         constexpr int c_ncols_dst = decltype(c_tag)::value;
+        if (tok_launch(c_tag)) {
+            return;
+        }
         if constexpr (mmvq_kdec_type(type) && c_ncols_dst > 1 && !nt_w) {
             static const int kdec_mode = [] { const char * e = getenv("GGML_CUDA_MMVQ_KDEC"); return e ? atoi(e) : 2; }();
             if (kdec_mode == 2 && warp_size == 32 && !has_ids && !mmvq_has_existing_fusion(fusion) &&
@@ -3103,6 +3120,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
+            // one column: the types whose grid lookups limit the generic kernel
+            if constexpr (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S) {
+                if ((type == GGML_TYPE_IQ2_S || !mmvq_has_existing_fusion(fusion)) && tok_launch(std::integral_constant<int, 1>{})) {
+                    break;
+                }
+            }
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
