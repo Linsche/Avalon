@@ -82,7 +82,9 @@ everything else in this README describes the original. This fork adds:
   - the MTP layer's routed and shared experts in host memory;
   - the fused up / gate kernel for short rows;
   - quantized strided views;
-  - a server that did not end after SIGTERM.
+  - a server that did not end after SIGTERM;
+  - a broken eviction list in the MoE expert cache with an MTP layer: the server hung or aborted in the middle of an
+    answer (NemoChonk ISTA IQ3_S with its MXFP4 MTP layer: every benchmark run within 25 s, now 110 tasks without one).
 
 Measured on an RX 6800 16 GB, ROCm 10.2, PCIe 4.0, 62 GB RAM, with the MTP draft (2 tokens), Dec 2026:
 

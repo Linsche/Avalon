@@ -10083,6 +10083,11 @@ static void moe_hosted_plan_tail(moe_hosted_state & st) {
                 device.freq_demands++;
                 device.renewed_demands++;
                 moe_cache_slot & slot = pool->slots[tl.slots[row]];
+                // the graph can end before this runs: its waiter has then unpinned the rows, and an admission (an earlier
+                // row's too) may have evicted this entry. Not in the LRU any more: relinking it closes the list to a loop
+                if (slot.state != moe_cache_slot_state::valid || !(slot.key == moe_cache_key{key, expert})) {
+                    continue;
+                }
                 slot.freq += slot.freq < (session.config.lfu ? session.config.lfu_cap : std::numeric_limits<uint16_t>::max());
                 moe_cache_lru_remove(*pool, tl.slots[row]);
                 moe_cache_lru_push_back(*pool, tl.slots[row]);
@@ -10094,9 +10099,11 @@ static void moe_hosted_plan_tail(moe_hosted_state & st) {
                     moe_cache_device & dk = *session.devices[tl.remote[row]];
                     moe_cache_pool & pk = *dk.pools[moe_cache_pool_of(dk, key)];
                     moe_cache_slot & slot = pk.slots[tl.remote_slot[row]];
-                    slot.freq += slot.freq < (session.config.lfu ? session.config.lfu_cap : std::numeric_limits<uint16_t>::max());
-                    moe_cache_lru_remove(pk, tl.remote_slot[row]);
-                    moe_cache_lru_push_back(pk, tl.remote_slot[row]);
+                    if (slot.state == moe_cache_slot_state::valid && slot.key == moe_cache_key{key, expert}) {   // as above
+                        slot.freq += slot.freq < (session.config.lfu ? session.config.lfu_cap : std::numeric_limits<uint16_t>::max());
+                        moe_cache_lru_remove(pk, tl.remote_slot[row]);
+                        moe_cache_lru_push_back(pk, tl.remote_slot[row]);
+                    }
                     dk.split_served++;
                     device.split_remote++;
                     device.hits += tl.remote_run[row];
