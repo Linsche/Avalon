@@ -42,18 +42,21 @@ everything else in this README describes the original. This fork adds:
   - The int8 matrix product (MMQ) with inner loops written for RDNA2: no 32-bit multiplications (a quarter of the rate
     there), no accumulators to clear, one address per row and step, steps of 32 values so that the registers suffice.
     Q6_K 48 % faster, Q5_K 31 %, Q4_K 28 %, IQ3_S 12 %, IQ2_S 11 %, IQ3_XXS 9 %.
+  - Q2_K and Q3_K too, which ISTA's mixed GGUFs use: the Q2_K products of a prompt take an eighth of the time, the Q3_K
+    ones 24 % less. Muse Glimmer ISTA IQ3_S, a prompt of ~9,500 tokens: 262 -> 394 t/s.
   - These types and Q8_0 no longer go to rocBLAS in a large batch (Q6_K only where a matrix has more outputs than
     inputs). Qwen4-35B-A3B, prompts of ~4,600 tokens: Q8_0 1,870 -> 2,040 t/s, ISTA's Q4_K_S (its dense matrices are
     Q8_0) 1,900 -> 2,090 t/s. The perplexity stays within its error on every text measured.
   - For the other types, matrices of 8,192 inputs and more with fewer outputs by MMQ too, rocBLAS is slow for that shape
     (`GGML_CUDA_RDNA2_MMQ_WIDE=0` turns this and the Q6_K rule off).
 - **RDNA2 generation speed with a draft.** Checking a draft multiplies the dense matrices by a few tokens at once. A kernel
-  of its own for that (`mmvq-tok.cuh`, up to 8 tokens; Q4_K, Q5_K, IQ3_S, IQ3_XXS, IQ2_S) unpacks each weight once for all
+  of its own for that (`mmvq-tok.cuh`, up to 8 tokens; Q2_K - Q5_K, IQ3_S, IQ3_XXS, IQ2_S) unpacks each weight once for all
   tokens, loads the activations once for several rows and reads the IQ types' grids from shared memory. Muse Glimmer: a
   step with 4 draft tokens 71 -> 50 ms, 38 -> 46 t/s; 32 t/s before with drafts of up to 15 tokens. Without a draft 3 %
   (IQ2_S, IQ3_S). The perplexity in steps of 5 tokens stays within its error (6.749 / 6.754).
   Q8_0 with long rows and few of them takes it too, with one token as well: the hyper-connection products of 8,192 x 256
   12.6 -> 7.3 us, a step of Qwen4-35B-A3B Q8_0 with 2 draft tokens 22.4 -> 22.05 ms (1.7 %).
+  Q2_K and Q3_K as well: Muse Glimmer ISTA IQ3_S with its draft 40 -> 48 t/s (code), 35 -> 39 t/s (German text).
   `GGML_CUDA_MMVQ_TOK=0` turns it off.
 - **Qwen4-35B-A3B extras.** The original loads Qwen4 itself since
   [#100](https://github.com/freriadoc/Avalon/pull/100), see [Qwen4-35B-A3B](#qwen4-35b-a3b); its loading code replaced
@@ -70,7 +73,7 @@ everything else in this README describes the original. This fork adds:
   - fused kernels for the hyper-connection post / pre-norm, the clamped relu^2 and the delta product: the gated delta
     net reads q, the decay and v in place of their padded copies (`GGML_CUDA_GDN_HH=0` turns this off);
   - its MTP layer (`-md` with the MTP GGUF) works, but is slower on the RX 6800 (verifying a draft misses more experts in
-    the cache), so it is not used below.
+    the cache), so it is not used below with Unsloth's file.
 - **`--ple` / `--shard FILE,...`** (from upstream llama.cpp): the model's other GGUF shards given by path, in place of the
   ones found by name. With Unsloth's split files the second shard holds only the per-layer embedding (engram) table, so
   another quantization's table can be used, e.g. the UD-Q5_K_XL model with the Q8_0 table (same speed, ~6 GB more
@@ -94,6 +97,8 @@ Measured on an RX 6800 16 GB, ROCm 10.2, PCIe 4.0, 62 GB RAM, with the MTP draft
 | Qwen3.8-Flash-Next UD-IQ3_XXS (Unsloth) | 44 – 60 t/s | ~950 t/s / — |
 | NemoChonk-Nano-95B-A7B UD-IQ3_XXS (Unsloth), no MTP | 52 – 53 t/s | ~900 t/s / ~45 t/s |
 | Muse-Glimmer-1.5-30B UD-IQ3_XXS (Unsloth), DFlash draft (up to 4 tokens) | 66 – 70 t/s | 400 t/s (357 before the RDNA2 loops) / 45 – 49 t/s |
+| Muse-Glimmer-1.5-30B GSQ-RCO IQ3_S (ISTA-DASLab), the same draft | 39 – 48 t/s | 394 t/s (262 before the Q2_K / Q3_K loops) / 40 t/s |
+| NemoChonk-Nano-95B-A7B GSQ-RCO IQ3_S (ISTA-DASLab), MXFP4 MTP draft | 53 t/s (median of 66 tasks) | — |
 
 Muse Glimmer is dense, all of it on the GPU with its draft and 131k of context: `-c 131072 -b 4096 -ub 512 -fa on
 -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 --spec-type draft-dflash --spec-draft-n-max 4`, a long prompt of ~9,700 tokens.

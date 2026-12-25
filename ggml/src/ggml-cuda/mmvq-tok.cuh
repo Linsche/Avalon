@@ -16,15 +16,21 @@
 
 static constexpr __host__ __device__ bool mmvq_tok_type(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS ||
-           type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q8_0;
+           type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
 }
 
 // the weights as bytes in v; the dot product: ds.x*(a0*d0 + a1*d1) - b*ds.y, d0 / d1 the sums of v[0..3] / v[4..7]
 // (one scale for all 32 values: ds.x*a0*(d0 + d1))
+// Q2_K, Q3_K: ds.x*(a0*d0 + a1*d1 - b*s0 - b1*s1), s0 / s1 the sums of the activations of v[0..3] / v[4..7]
 struct mmvq_tok_dec {
     int   v[8];
-    float a0, a1, b;
+    float a0, a1, b, b1;
 };
+
+template <ggml_type type>
+static constexpr __host__ __device__ bool mmvq_tok_half_sums() {
+    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
+}
 
 template <ggml_type type>
 static constexpr __device__ bool mmvq_tok_two_scales() {
@@ -95,6 +101,26 @@ static __device__ __forceinline__ void mmvq_tok_load(const char * __restrict__ v
         o.sc    = sc;
         o.signs = m;
         o.dm    = mmvq_tok_u32(&b->dm);
+    } else if constexpr (type == GGML_TYPE_Q2_K) {
+        const block_q2_K * b = (const block_q2_K *) vrow + kb;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            o.q[k] = ((const uint32_t *) (b->qs + 32*(s/4)))[k];
+        }
+        o.sc = *(const uint16_t *) (b->scales + 2*s);
+        o.dm = mmvq_tok_u32(&b->dm);
+    } else if constexpr (type == GGML_TYPE_Q3_K) {
+        const block_q3_K * b = (const block_q3_K *) vrow + kb;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            o.q[k] = mmvq_tok_u32(b->qs + 32*(s/4) + 4*k);
+            o.h[k] = mmvq_tok_u32(b->hmask + 4*k);
+        }
+        // the scales of the 16-value blocks 2*s and 2*s + 1
+        const uint32_t lo = *(const uint16_t *) (b->scales + 2*(s % 4)) >> (4*(s/4));
+        const uint32_t hi = *(const uint16_t *) (b->scales + 8 + 2*(s % 2)) >> (2*(s/2));
+        o.sc = (lo & 0x0F0F) | ((hi & 0x0303) << 4);
+        o.dm = *(const uint16_t *) &b->d;
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         const block_q8_0 * b = (const block_q8_0 *) vrow + sb;
 #pragma unroll
@@ -147,6 +173,21 @@ static __device__ __forceinline__ void mmvq_tok_decode(const mmvq_tok_raw & r, c
         o.b  = dm.y * r.signs;
         return;
     }
+    if constexpr (type == GGML_TYPE_Q2_K) {
+        const int sh = 2*(s & 3);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            o.v[k] = (r.q[k] >> sh) & 0x03030303;
+        }
+        half2 hdm;
+        memcpy(&hdm, &r.dm, sizeof(hdm));
+        const float2 dm = __half22float2(hdm);
+        o.a0 = dm.x * (int) (r.sc         & 0xF);
+        o.b  = dm.y * (int) ((r.sc >>  4) & 0xF);
+        o.a1 = dm.x * (int) ((r.sc >>  8) & 0xF);
+        o.b1 = dm.y * (int) ((r.sc >> 12) & 0xF);
+        return;
+    }
     ggml_half hd;
     const uint16_t d16 = (uint16_t) r.dm;
     memcpy(&hd, &d16, sizeof(hd));
@@ -159,6 +200,17 @@ static __device__ __forceinline__ void mmvq_tok_decode(const mmvq_tok_raw & r, c
         }
         o.a0 = d;
         o.a1 = d;
+    } else if constexpr (type == GGML_TYPE_Q3_K) {
+        // 0 .. 7, the offset of 4 by the activations' sums
+        const int sh = 2*(s & 3);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            o.v[k] = ((r.q[k] >> sh) & 0x03030303) | (((r.h[k] >> s) & 0x01010101) << 2);
+        }
+        o.a0 = d * ((int) (r.sc & 0xFF) - 32);
+        o.a1 = d * ((int) (r.sc >>   8) - 32);
+        o.b  = 4.0f*o.a0;
+        o.b1 = 4.0f*o.a1;
     } else if constexpr (type == GGML_TYPE_IQ3_S) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -193,6 +245,7 @@ static __device__ __forceinline__ void mmvq_tok_decode(const mmvq_tok_raw & r, c
 struct mmvq_tok_act {
     int    q[8];
     float2 ds;
+    float  s0, s1;   // mmvq_tok_half_sums
 };
 
 template <ggml_type type>
@@ -205,6 +258,8 @@ static __device__ __forceinline__ float mmvq_tok_dot(const mmvq_tok_dec & w, con
     }
     if constexpr (mmvq_tok_two_scales<type>()) {
         return u.ds.x * (w.a0*d0 + w.a1*d1);
+    } else if constexpr (mmvq_tok_half_sums<type>()) {
+        return u.ds.x * ((w.a0*d0 + w.a1*d1) - (w.b*u.s0 + w.b1*u.s1));
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         return u.ds.x * (w.a0*(d0 + d1)) - w.b*u.ds.y;
     } else {
@@ -244,8 +299,18 @@ static __device__ __forceinline__ void mmvq_tok_rows(const void * __restrict__ v
                 u[j].q[k] = get_int_b4(b->qs, k);
             }
             u[j].ds = __half22float2(b->ds);
+            if constexpr (mmvq_tok_half_sums<type>()) {
+                int s0 = 0, s1 = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    s0 = ggml_cuda_dp4a(0x01010101, u[j].q[k],     s0);
+                    s1 = ggml_cuda_dp4a(0x01010101, u[j].q[k + 4], s1);
+                }
+                u[j].s0 = s0;
+                u[j].s1 = s1;
+            }
         }
-mmvq_tok_raw raw[R][has_gate ? 2 : 1];
+        mmvq_tok_raw raw[R][has_gate ? 2 : 1];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             mmvq_tok_load<type>(rx[r], sb, raw[r][0]);
