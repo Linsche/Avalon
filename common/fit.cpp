@@ -38,7 +38,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        const std::vector<std::string> * paths_other = nullptr,
+        const llama_model_params * mparams_other = nullptr,
+        const llama_context_params * cparams_other = nullptr) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -60,19 +63,48 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    std::vector<const char *> paths;
-    for (const std::string & p : paths_model) {
-        paths.push_back(p.c_str());
-    }
-    llama_model * model = paths.size() > 1 ? llama_model_load_from_splits(paths.data(), paths.size(), mparams_copy)
-                                           : llama_model_load_from_file(paths.at(0), mparams_copy);
+    const auto load = [](const std::vector<std::string> & files, const llama_model_params & params) {
+        std::vector<const char *> paths;
+        for (const std::string & p : files) {
+            paths.push_back(p.c_str());
+        }
+        return paths.size() > 1 ? llama_model_load_from_splits(paths.data(), paths.size(), params)
+                                : llama_model_load_from_file(paths.at(0), params);
+    };
+    llama_model * model = load(paths_model, mparams_copy);
     if (model == nullptr) {
         llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
         throw std::runtime_error("failed to load model");
     }
 
-    llama_context * ctx = llama_init_from_model(model, *cparams);
+    // a draft that borrows the target's embeddings or head (DFlash, EAGLE3, Gemma4Assistant) needs the target's context
+    // to be built: the target loaded and its context created without memory, as for the main measurement
+    llama_model   * model_other = nullptr;
+    llama_context * ctx_other   = nullptr;
+    llama_context_params cparams_copy = *cparams;
+    if (paths_other != nullptr) {
+        llama_model_params mparams_other_copy = *mparams_other;
+        mparams_other_copy.no_alloc  = true;
+        mparams_other_copy.load_mode = LLAMA_LOAD_MODE_NONE;
+        model_other = load(*paths_other, mparams_other_copy);
+        ctx_other = model_other ? llama_init_from_model(model_other, *cparams_other) : nullptr;
+        if (ctx_other == nullptr) {
+            if (model_other) {
+                llama_model_free(model_other);
+            }
+            llama_model_free(model);
+            llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
+            throw std::runtime_error("failed to create the target's llama_context for the extra model");
+        }
+        cparams_copy.ctx_other = ctx_other;
+    }
+
+    llama_context * ctx = llama_init_from_model(model, cparams_copy);
     if (ctx == nullptr) {
+        if (ctx_other) {
+            llama_free(ctx_other);
+            llama_model_free(model_other);
+        }
         llama_model_free(model);
         llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
         throw std::runtime_error("failed to create llama_context from model");
@@ -155,6 +187,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     llama_free(ctx);
     llama_model_free(model);
+    if (ctx_other) {
+        llama_free(ctx_other);
+        llama_model_free(model_other);
+    }
     llama_log_set(ud.original_logger.callback, ud.original_logger.user_data);
 
     return ret;
@@ -227,8 +263,23 @@ static void common_params_fit_impl(
 
             dmds_t measured;
             try {
-                measured = common_get_device_memory_data_impl(
-                    extra->shares_model ? paths_model : std::vector<std::string>{ extra->path_model }, extra->mparams, extra->cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level);
+                const std::vector<std::string> paths_extra = extra->shares_model ? paths_model : std::vector<std::string>{ extra->path_model };
+                try {
+                    measured = common_get_device_memory_data_impl(
+                        paths_extra, extra->mparams, extra->cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level);
+                } catch (const std::runtime_error & e) {
+                    // a draft that needs the target's context (DFlash: "requires ctx_other"): measured again with the
+                    // target's context built alongside (without it the draft was left out and could not be allocated
+                    // once the main model took the whole card: its 309 MiB compute buffer on a 3090, 23 Dec.)
+                    // (llama_init_from_model logs "requires ctx_other" and returns null: only the context failed)
+                    if (strstr(e.what(), "llama_context") == nullptr) {
+                        throw;
+                    }
+                    LOG_TRC("%s: the extra model needs the target's context, measuring it with one\n", __func__);
+                    measured = common_get_device_memory_data_impl(
+                        paths_extra, extra->mparams, extra->cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level,
+                        &paths_model, mparams, cparams);
+                }
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());

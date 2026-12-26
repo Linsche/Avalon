@@ -1383,16 +1383,24 @@ static __device__ __forceinline__ float li_ord_to_float_nv(const uint32_t o) {
     return __uint_as_float(o & 0x80000000u ? o ^ 0x80000000u : ~o);
 }
 
-// one warp: li_topk_compact (32-bit ballots)
+// one warp: li_topk_compact (32-bit ballots). CREG: the candidates wholly in registers before the first write, no
+// read between the writes (the same list)
+template <bool CREG>
 static __device__ __forceinline__ void li_topk_compact_nv(uint2 * __restrict__ c, const int n, const int k, const int lane,
         int * cnt, int64_t * thr) {
     constexpr int PER = LI_TOPK_CAP_NV/32;
     const uint32_t below = (1u << lane) - 1;
     uint32_t h[PER];
+    uint32_t hy[PER];
 #pragma unroll
     for (int i = 0; i < PER; i++) {
         const int j = 32*i + lane;
-        h[i] = j < n ? c[j].x : 0u;
+        if (CREG) {
+            const uint2 cv = j < n ? c[j] : make_uint2(0u, 0u);
+            h[i] = cv.x; hy[i] = cv.y;
+        } else {
+            h[i] = j < n ? c[j].x : 0u; hy[i] = 0u;
+        }
     }
     uint32_t T = 0;
 #pragma unroll 1
@@ -1425,10 +1433,14 @@ static __device__ __forceinline__ void li_topk_compact_nv(uint2 * __restrict__ c
         const bool keep = j < n && (h[i] > T || (is_eq && eq + __popc(me & below) < r));
         const uint32_t mk = __ballot_sync(0xffffffffu, keep);
         uint2 v = make_uint2(0, 0);
-        if (keep) {
-            v = c[j];
+        if (CREG) {
+            v = make_uint2(h[i], hy[i]);
+        } else {
+            if (keep) {
+                v = c[j];
+            }
+            __syncwarp();
         }
-        __syncwarp();
         if (keep) {
             c[kept + __popc(mk & below)] = v;
         }
@@ -1472,21 +1484,64 @@ static __global__ void __launch_bounds__(1024) lightning_indexer_pass_smin_nv(co
     }
 }
 
-template <bool K16>
-static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
+// pmax[p]: the greatest position of the keys of pass p when the pass is whole and every key lives, else INT_MAX
+// (lightning_indexer_topk_f16_nv<., true>: a pass at or under the block's first query needs no mask). A block a pass
+static __global__ void __launch_bounds__(128) lightning_indexer_pass_max_nv(const int32_t * __restrict__ cpos, const int64_t n_kv,
+        int32_t * __restrict__ pmax) {
+    __shared__ int32_t m;
+    const int64_t i = (int64_t) blockIdx.x*128 + threadIdx.x;
+    if (threadIdx.x == 0) {
+        m = -1;
+    }
+    __syncthreads();
+    const int32_t v = i < n_kv ? cpos[i] : -1;
+    atomicMax(&m, v < 0 ? INT_MAX : v);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        pmax[blockIdx.x] = m;
+    }
+}
+
+// the keys to FP16 rows of 256 bytes, once a call (GGML_CUDA_INDEXER_V2=2): every block reads every key
+static __global__ void lightning_indexer_keys_f16_nv(const char * __restrict__ K, const size_t nbk2, const int32_t * __restrict__ k_idx,
+        const int64_t n_kv, const bool k16, uint32_t * __restrict__ dst) {
+    const int64_t i = (int64_t) blockIdx.x*256 + threadIdx.x, r = i >> 6;
+    const int c = (int) (i & 63);
+    if (r < n_kv) {
+        const char * row = K + (k_idx ? (int64_t) k_idx[r] : r)*nbk2;
+        if (k16) {
+            dst[i] = ((const uint32_t *) row)[c];
+        } else {
+            const float2 v = ((const float2 *) row)[c];
+            const half2 hh = __floats2half2_rn(v.x, v.y);
+            dst[i] = *(const uint32_t *) &hh;
+        }
+    }
+}
+
+// V2 (GGML_CUDA_INDEXER_V2, the same selection): a row past the list's bound
+// compacts every row of the block in that pass (one stall of the block in place of one a row), the candidates of a
+// compaction in registers; the mask's positions not read for a pass every query of the block sees (smin[n_pass + p]: its
+// greatest position); the next pass's keys loaded before the selection; two blocks an SM (128 registers; the queries at a
+// row of 128 with their 16-byte groups swapped by the row, the scores unpadded: 50 064 bytes of shared memory)
+// T16 (with V2; GGML_CUDA_INDEXER_V2=2): blocks of 16 queries and 4 warps, passes of 64 keys, four blocks an SM
+template <bool K16, bool V2, bool T16>
+static __global__ void __launch_bounds__(T16 ? 128 : 256, T16 ? 4 : V2 ? 2 : 1) lightning_indexer_topk_f16_nv(
         const float * Q, const char * K, const float * W, int32_t * dst, uint2 * __restrict__ cand,
         const int64_t n_batch, const int64_t n_kv, const int k_top,
         const size_t nbq1, const size_t nbq2, const size_t nbk2, const size_t nbw1,
         const int32_t * __restrict__ k_idx, const int32_t * __restrict__ cpos, const int32_t * __restrict__ tpos,
         const int32_t * __restrict__ smin) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NH = 4, QLD = 136, TOK = 32, KT = 128;
+    constexpr int NH = 4, QLD = V2 ? 128 : 136, SCP = V2 ? 0 : 4, TOK = T16 ? 16 : 32, KT = T16 ? 64 : 128, NW = T16 ? 4 : 8, CJ = KT/8, KS = T16 ? 1 : 0;
     extern __shared__ __align__(16) unsigned char li_dyn[];
     half * qs = (half *) li_dyn;
-    float (*sc)[KT + 4] = (float (*)[KT + 4]) (li_dyn + NH*TOK*QLD*sizeof(half));
+    float (*sc)[KT + SCP] = (float (*)[KT + SCP]) (li_dyn + NH*TOK*QLD*sizeof(half));
     __shared__ float ws[NH][TOK];
     __shared__ int vis;
     __shared__ int32_t s_last;
+    __shared__ int32_t s_first;
+    __shared__ int s_need;
     __shared__ int s_cnt[TOK];
     __shared__ int64_t s_thr[TOK];
     const int lane = threadIdx.x, warp = threadIdx.y, tid = warp*32 + lane;
@@ -1494,8 +1549,8 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
     const int64_t start_batch = (int64_t) blockIdx.y*TOK;
 
 #pragma unroll
-    for (int p = 0; p < NH*TOK/64; p++) {
-        const int row = (tid >> 2) + 64*p, qd = (tid & 3)*32, h = row / TOK, r = row % TOK;
+    for (int p = 0; p < NH*TOK/(8*NW); p++) {
+        const int row = (tid >> 2) + 8*NW*p, qd = (tid & 3)*32, h = row / TOK, r = row % TOK;
         uint32_t hw[16];
 #pragma unroll
         for (int q = 0; q < 8; q++) {
@@ -1506,10 +1561,18 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
             const half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
             hw[2*q] = *(const uint32_t *) &a; hw[2*q + 1] = *(const uint32_t *) &b;
         }
-        uint4 * d = (uint4 *) (qs + row*QLD + qd);
+        if (V2) {
+            uint4 * d = (uint4 *) (qs + row*QLD);
 #pragma unroll
-        for (int q = 0; q < 4; q++) {
-            d[q] = make_uint4(hw[4*q], hw[4*q + 1], hw[4*q + 2], hw[4*q + 3]);
+            for (int q = 0; q < 4; q++) {
+                d[(4*(tid & 3) + q) ^ (r & 7)] = make_uint4(hw[4*q], hw[4*q + 1], hw[4*q + 2], hw[4*q + 3]);
+            }
+        } else {
+            uint4 * d = (uint4 *) (qs + row*QLD + qd);
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                d[q] = make_uint4(hw[4*q], hw[4*q + 1], hw[4*q + 2], hw[4*q + 3]);
+            }
         }
     }
     if (tid < NH*TOK) {
@@ -1523,47 +1586,26 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
     if (tid == 0) {
         vis = 0;
         s_last = -1;
+        s_first = INT_MAX;
+        s_need = 0;
     }
     __syncthreads();
     if (tid < TOK && start_batch + tid < n_batch) {
         atomicMax(&s_last, tpos[start_batch + tid]);
+        atomicMin(&s_first, tpos[start_batch + tid]);
     }
     __syncthreads();
 
-    const int o_r = tid >> 3, o_c = (tid & 7)*16;
+    const int o_r = tid >> 3, o_c = (tid & 7)*CJ;
     const int64_t o_batch = start_batch + o_r;
     const int32_t o_pos = o_batch < n_batch ? tpos[o_batch] : -1;
     uint2 * c_row = cand + (o_batch < n_batch ? o_batch : 0)*LI_TOPK_CAP_NV;
-    const int n_pass = (int) ((n_kv + KT - 1)/KT);
-#pragma unroll 1
-    for (int kp = 0; kp < n_pass; kp++) {
-        if (smin && smin[kp] > s_last) {
-            break;
-        }
-        const int64_t base = (int64_t) kp*KT;
-        float mk[16];
-#pragma unroll
-        for (int j = 0; j < 16; j++) {
-            const int32_t p = o_batch < n_batch && base + o_c + j < n_kv ? cpos[base + o_c + j] : -1;
-            mk[j] = p >= 0 && p <= o_pos ? 0.0f : -INFINITY;
-        }
-        {
-            bool any = false;
-#pragma unroll
-            for (int j = 0; j < 16; j++) {
-                any = any || mk[j] > -INFINITY;
-            }
-            if (any) {
-                vis = kp + 1;
-            }
-        }
-        __syncthreads();
-        const bool scored = vis == kp + 1;
-        if (scored) {
-            uint32_t kf[2][8][2];
+    const int n_pass = (int) ((n_kv + KT - 1)/KT), n_pass128 = (int) ((n_kv + 127)/128);
+    uint32_t kf[2][8][2];
+    auto load_keys = [&](const int64_t kbase) {
 #pragma unroll
             for (int n = 0; n < 2; n++) {
-                const int64_t i_kv = base + 16*warp + 8*n + g;
+                const int64_t i_kv = kbase + 16*warp + 8*n + g;
                 const bool live = i_kv < n_kv;
                 const char * k_row = K + (live ? (k_idx ? (int64_t) k_idx[i_kv] : i_kv) : 0)*nbk2;
 #pragma unroll
@@ -1585,6 +1627,40 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
                     }
                 }
             }
+    };
+    if (V2) load_keys(0);
+#pragma unroll 1
+    for (int kp = 0; kp < n_pass; kp++) {
+        if (smin && smin[kp >> KS] > s_last) {
+            break;
+        }
+        const int64_t base = (int64_t) kp*KT;
+        float mk[CJ];
+        if (V2 && smin[n_pass128 + (kp >> KS)] <= s_first) {
+#pragma unroll
+            for (int j = 0; j < CJ; j++) mk[j] = 0.0f;
+            vis = kp + 1;
+        } else {
+#pragma unroll
+        for (int j = 0; j < CJ; j++) {
+            const int32_t p = o_batch < n_batch && base + o_c + j < n_kv ? cpos[base + o_c + j] : -1;
+            mk[j] = p >= 0 && p <= o_pos ? 0.0f : -INFINITY;
+        }
+        {
+            bool any = false;
+#pragma unroll
+            for (int j = 0; j < CJ; j++) {
+                any = any || mk[j] > -INFINITY;
+            }
+            if (any) {
+                vis = kp + 1;
+            }
+        }
+        }
+        __syncthreads();
+        const bool scored = vis == kp + 1;
+        if (scored) {
+            if (!V2) load_keys(base);
 #pragma unroll
             for (int gg = 0; gg < TOK/16; gg++) {
                 float acc[NH][2][4];
@@ -1598,9 +1674,11 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
                 for (int ks = 0; ks < 8; ks++) {
 #pragma unroll
                     for (int h = 0; h < NH; h++) {
-                        const uint32_t * ar0 = (const uint32_t *) (qs + (h*TOK + 16*gg + g)*QLD + 16*ks) + tig;
-                        const uint32_t * ar1 = (const uint32_t *) (qs + (h*TOK + 16*gg + g + 8)*QLD + 16*ks) + tig;
-                        const uint32_t A0 = ar0[0], A1 = ar1[0], A2 = ar0[4], A3 = ar1[4];
+                        // V2: the row's 16-byte groups swapped by the row (no bank conflict at a row of 128)
+                        const uint32_t * ar0 = (const uint32_t *) (qs + (h*TOK + 16*gg + g)*QLD);
+                        const uint32_t * ar1 = (const uint32_t *) (qs + (h*TOK + 16*gg + g + 8)*QLD);
+                        const int w0 = V2 ? (8*ks + tig) ^ (4*g) : 8*ks + tig, w1 = V2 ? (8*ks + 4 + tig) ^ (4*g) : 8*ks + 4 + tig;
+                        const uint32_t A0 = ar0[w0], A1 = ar1[w0], A2 = ar0[w1], A3 = ar1[w1];
 #pragma unroll
                         for (int n = 0; n < 2; n++) {
                             asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -1623,14 +1701,15 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
                     }
             }
         }
+        if (V2 && kp + 1 < n_pass) load_keys(base + KT);
         __syncthreads();
         {
             const int64_t thr = s_thr[o_r];
             const int     n0  = s_cnt[o_r];
-            uint32_t ok[16];
+            uint32_t ok[CJ];
             uint32_t sel = 0;
 #pragma unroll
-            for (int j = 0; j < 16; j++) {
+            for (int j = 0; j < CJ; j++) {
                 const float v = (scored ? sc[o_r][o_c + j] : 0.0f) + mk[j];
                 ok[j] = li_float_to_ord_nv(v);
                 if (o_batch < n_batch && base + o_c + j < n_kv && (int64_t) ok[j] > thr) {
@@ -1648,34 +1727,35 @@ static __global__ void __launch_bounds__(256) lightning_indexer_topk_f16_nv(
             }
             int pos = n0 + incl - cnt;
 #pragma unroll
-            for (int j = 0; j < 16; j++) {
+            for (int j = 0; j < CJ; j++) {
                 if ((sel >> j) & 1) {
                     c_row[pos++] = make_uint2(ok[j], (uint32_t) (base + o_c + j));
                 }
             }
             if ((lane & 7) == 7 && o_batch < n_batch) {
                 s_cnt[o_r] = n0 + incl;
+                if (V2 && n0 + incl > LI_TOPK_CAP_NV - KT) s_need = kp + 1;
             }
         }
         __syncthreads();
 #pragma unroll 1
-        for (int r = warp; r < TOK; r += 8) {
+        for (int r = warp; r < TOK; r += NW) {
             const int n = s_cnt[r];
-            if (start_batch + r < n_batch && n > LI_TOPK_CAP_NV - KT) {
-                li_topk_compact_nv(cand + (start_batch + r)*LI_TOPK_CAP_NV, n, k_top, lane, &s_cnt[r], &s_thr[r]);
+            if (start_batch + r < n_batch && (V2 ? (s_need == kp + 1 && n > k_top) : n > LI_TOPK_CAP_NV - KT)) {
+                li_topk_compact_nv<V2>(cand + (start_batch + r)*LI_TOPK_CAP_NV, n, k_top, lane, &s_cnt[r], &s_thr[r]);
             }
         }
         __syncthreads();
     }
 #pragma unroll 1
-    for (int r = warp; r < TOK; r += 8) {
+    for (int r = warp; r < TOK; r += NW) {
         if (start_batch + r >= n_batch) {
             continue;
         }
         uint2 * c = cand + (start_batch + r)*LI_TOPK_CAP_NV;
         const int n = s_cnt[r];
         if (n > k_top) {
-            li_topk_compact_nv(c, n, k_top, lane, &s_cnt[r], &s_thr[r]);
+            li_topk_compact_nv<V2>(c, n, k_top, lane, &s_cnt[r], &s_thr[r]);
         }
         __syncwarp();
         int32_t * d_idx = dst + (start_batch + r)*k_top;
@@ -1839,24 +1919,38 @@ static void ggml_cuda_lightning_indexer_topk(ggml_backend_cuda_context & ctx, gg
     ggml_cuda_pool_alloc<int32_t> smin_alloc(ctx.pool());
     int32_t * smin = nullptr;
     if (stop_on) {
-        smin = smin_alloc.alloc(n_pass);
+        smin = smin_alloc.alloc(2*n_pass);
         lightning_indexer_pass_smin_nv<<<1, 1024, 0, ctx.stream()>>>(cpos, n_kv, n_pass, smin);
+    }
+    // GGML_CUDA_INDEXER_V2 (the same selection whatever its value): 2 (the default) the keys to FP16 once a call, then blocks of 16
+    // queries (lightning_indexer_topk_f16_nv<true, true, true>); 1 blocks of 32 queries on the keys as they are; 0 the former kernel
+    static const int v2 = !stop_on ? 0 : getenv("GGML_CUDA_INDEXER_V2") ? atoi(getenv("GGML_CUDA_INDEXER_V2")) : 2;
+    static constexpr size_t smem_v2 = 4*32*128*sizeof(half) + 32*128*sizeof(float), smem_t16 = 4*16*128*sizeof(half) + 16*64*sizeof(float);
+    if (v2 != 0) {
+        lightning_indexer_pass_max_nv<<<n_pass, 128, 0, ctx.stream()>>>(cpos, n_kv, smin + n_pass);
     }
     static bool attr_done[GGML_CUDA_MAX_DEVICES] = {};
     if (!attr_done[ctx.device]) {
-        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
-        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<true, false, false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) LIGHTNING_INDEXER_NV_SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<true, true, false>,   cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_v2));
+        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<false, true, false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_v2));
+        CUDA_CHECK(cudaFuncSetAttribute(lightning_indexer_topk_f16_nv<true, true, true>,    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_t16));
         attr_done[ctx.device] = true;
     }
-    const dim3 block(32, 8);
-    const dim3 grid(1, (unsigned) ((n_batch + 31)/32), 1);
-#define LI_TOPK_NV(K16) lightning_indexer_topk_f16_nv<K16><<<grid, block, LIGHTNING_INDEXER_NV_SMEM, ctx.stream()>>>((const float *) q->data, \
-        (const char *) k->data, (const float *) w->data, (int32_t *) dst->data, cand, n_batch, n_kv, k_top, q->nb[1], q->nb[2], k->nb[2], \
-        w->nb[1], k_idx, cpos, tpos, smin)
-    if (k->type == GGML_TYPE_F16) {
-        LI_TOPK_NV(true);
+    ggml_cuda_pool_alloc<uint32_t> k16_alloc(ctx.pool());
+    const bool k_f16 = k->type == GGML_TYPE_F16;
+#define LI_TOPK_NV(K16, V2, T16, KD, KNB, KIDX, TOKS, WARPS, SMEM) lightning_indexer_topk_f16_nv<K16, V2, T16><<<dim3(1, (unsigned) ((n_batch + TOKS - 1)/TOKS), 1), \
+        dim3(32, WARPS), SMEM, ctx.stream()>>>((const float *) q->data, (const char *) (KD), (const float *) w->data, (int32_t *) dst->data, cand, n_batch, n_kv, k_top, \
+        q->nb[1], q->nb[2], KNB, w->nb[1], KIDX, cpos, tpos, smin)
+    if (v2 == 2) {
+        uint32_t * k16 = k16_alloc.alloc((size_t) n_kv*64);
+        lightning_indexer_keys_f16_nv<<<(unsigned) ((n_kv*64 + 255)/256), 256, 0, ctx.stream()>>>((const char *) k->data, k->nb[2], k_idx, n_kv, k_f16, k16);
+        LI_TOPK_NV(true, true, true, k16, (size_t) 256, (const int32_t *) nullptr, 16, 4, smem_t16);
+    } else if (v2 != 0) {
+        if (k_f16) { LI_TOPK_NV(true, true, false, k->data, k->nb[2], k_idx, 32, 8, smem_v2); } else { LI_TOPK_NV(false, true, false, k->data, k->nb[2], k_idx, 32, 8, smem_v2); }
     } else {
-        LI_TOPK_NV(false);
+        if (k_f16) { LI_TOPK_NV(true, false, false, k->data, k->nb[2], k_idx, 32, 8, LIGHTNING_INDEXER_NV_SMEM); } else { LI_TOPK_NV(false, false, false, k->data, k->nb[2], k_idx, 32, 8, LIGHTNING_INDEXER_NV_SMEM); }
     }
 #undef LI_TOPK_NV
 #else

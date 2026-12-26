@@ -998,6 +998,20 @@ static size_t ggml_sched_packed_expert_step(const struct ggml_tensor * t) {
     return step;
 }
 
+// whether the prefill ring (GGML_CUDA_MOE_RING_PREFILL) streams the experts of this expert tensor's layer: a packed one,
+// or an unpacked one (each expert's rows after the previous expert's), which ggml-cuda copies by parts.
+// Unpacked ones only with GGML_CUDA_MOE_RING_UNPACKED=1 in this fork, else such a model keeps the prefetch (#49): on the
+// RX 6800 Qwen3.8-Flash-Next UD-IQ3_XXS answers a prompt of 1,000 tokens with "3333..." through the ring
+static bool ggml_sched_ring_layer(const struct ggml_tensor * t) {
+    if (ggml_sched_packed_expert_step(t) != 0) {
+        return true;
+    }
+    static const bool unpacked = getenv("GGML_CUDA_MOE_RING_UNPACKED") && atoi(getenv("GGML_CUDA_MOE_RING_UNPACKED")) != 0;
+    return unpacked && t->ne[2] > 1 && t->ne[3] == 1 && ggml_is_quantized(t->type) && t->nb[1] == ggml_row_size(t->type, t->ne[0]) &&
+        t->nb[2] == t->nb[1]*t->ne[1] && t->buffer && !t->view_src &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
 // experts e0 .. e1 - 1 of an expert tensor of a packed layer into its copy (at their step), each with its pad, one 2D
 // copy; the last expert of the tensor without its pad (past ggml_nbytes: the copy's padding, zeroed by the caller)
 static void ggml_sched_copy_packed_experts(ggml_backend_t backend, struct ggml_tensor * dst, const struct ggml_tensor * src,
@@ -1059,6 +1073,38 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+// the scheduler's context buffer is ~1.9 GiB at a 256k context (graph_size * 20160 B). On Windows a plain
+// malloc comes from the CRT heap, which keeps the committed segment after free(): every rebuild / kept
+// plan left another ~1.9 GiB of dead commit. VirtualAlloc/VirtualFree returns it to the OS.
+#ifdef _WIN32
+static char * ggml_sched_context_buffer_alloc(size_t size) {
+    return (char *) VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+static void ggml_sched_context_buffer_free(char * p) {
+    if (p) {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+}
+#else
+static char * ggml_sched_context_buffer_alloc(size_t size) {
+    return (char *) malloc(size);
+}
+
+static void ggml_sched_context_buffer_free(char * p) {
+    free(p);
+}
+#endif
+
+// the context buffer holds tensor metadata for one graph (input copies, scratch, dep views); size it
+// from the graph's real node/leaf count, not the scheduler capacity graph_size (a 528-node graph
+// was given a 1.9 GiB arena and every kept plan held one)
+static size_t ggml_sched_context_buffer_size_for(size_t n_nodes, size_t n_leafs) {
+    const size_t n = n_nodes + n_leafs;
+    return n * (1 + 2*GGML_SCHED_MAX_SPLIT_INPUTS) * sizeof(struct ggml_tensor) +
+           ggml_graph_overhead_custom(n, false);
+}
+
 // a graph's split and allocation kept for later runs (ggml_backend_sched_plan_*): the scheduler's per-graph state,
 // swapped with it
 struct ggml_backend_sched_plan {
@@ -1070,6 +1116,7 @@ struct ggml_backend_sched_plan {
     bool     is_alloc    = false;
     bool     is_reset    = false;
     bool     arrays      = false;               // the arrays below exist
+    size_t   nodes_cap   = 0;                   // capacity of the four *_backend_ids arrays
 
     struct ggml_hash_set  hash_set = {};
     int                 * hv_tensor_backend_ids = nullptr;
@@ -1087,6 +1134,7 @@ struct ggml_backend_sched_plan {
     int graph_inputs_capacity = 0;
     struct ggml_context * ctx = nullptr;
     char * context_buffer     = nullptr;
+    size_t context_buffer_size = 0;
     std::unordered_set<const struct ggml_tensor *> * moe_hosted = nullptr;
     int64_t moe_hosted_ring_rows = INT64_MAX;
     bool moe_prompt_graph = false;
@@ -1237,6 +1285,7 @@ struct ggml_backend_sched {
     // the graph size the per-graph arrays were made for, and the kept plans (ggml_backend_sched_plan_*); the current
     // state's key: the graph it was allocated for when plan_set marked it
     size_t graph_size_max;
+    size_t nodes_cap;
     std::vector<ggml_backend_sched_plan *> * plans;
     // expert weights of a scheduler that will share this one's MoE cache session (the MTP draft), shown to the cache
     // with this scheduler's own when it primes it: the pools' shares count them (ggml_backend_sched_set_moe_guest_weights)
@@ -1653,13 +1702,14 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         if (!((gate == graph->nodes[i] && up == graph->nodes[i + 1]) || (gate == graph->nodes[i + 1] && up == graph->nodes[i])) ||
             !host_weights(gate) || !host_weights(up) || !host_weights(down) ||
             gate->src[2] != ids || up->src[2] != ids || gate->src[1] != up->src[1] ||
-            (!in_limits && !(ring_prefill && ids->ne[1] >= 128 && ggml_sched_packed_expert_step(gate->src[0])))) {
+            (!in_limits && !(ring_prefill && ids->ne[1] >= 128 && ggml_sched_ring_layer(gate->src[0])))) {
             continue;
         }
-        // the ring streams a packed layer's experts (gate, up and down of an expert in one row) and nothing else: an
-        // unpacked model's blocks keep the hosted path and the prefetch (before: every block of a prompt was hosted for
-        // the ring, which declined it, and ggml-cuda copied the whole layer into pool memory: out of memory, #49)
-        const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ggml_sched_packed_expert_step(gate->src[0]) != 0;
+        // the ring streams a packed layer's experts (gate, up and down of an expert in one row), or an unpacked one's by
+        // parts (ggml_sched_ring_layer), and nothing else: other blocks keep the hosted path and the prefetch (before
+        // 12 Nov.: every block of a prompt was hosted for the ring, which declined an unpacked layer, and ggml-cuda
+        // copied the whole layer into pool memory: out of memory, #49)
+        const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ggml_sched_ring_layer(gate->src[0]);
         // a block the cache does not hold (a tensor under its floor: the IQ3_S GGUF's Q2_0 down, 450 KiB an expert
         // under 512): ggml-cuda cannot host it, it runs on the CPU (before: an abort in ggml-cuda at the first graph)
         if (ggml_moe_cache.hosts &&
@@ -1751,7 +1801,31 @@ static bool ggml_backend_sched_copy_is_shared(ggml_backend_sched_t sched, size_t
     return sched->n_copies > 1 && tensor_id_copy(id, backend_id, 0) == tensor_id_copy(id, backend_id, 1);
 }
 
+// the four *_backend_ids arrays are sized for the graph that last split on them; a kept plan holds its own.
+// Grow them for the graph about to be split (calloc: stale prev ids from another shape are zero).
+static void ggml_sched_ensure_arrays(ggml_backend_sched_t sched, size_t n_nodes, size_t n_leafs) {
+    const size_t n_total = n_nodes + n_leafs;
+    const size_t need_nodes = n_total * (1 + 2*GGML_SCHED_MAX_SPLIT_INPUTS);
+    if (sched->nodes_cap >= need_nodes) {
+        return;
+    }
+    free(sched->node_backend_ids);
+    free(sched->leaf_backend_ids);
+    free(sched->prev_node_backend_ids);
+    free(sched->prev_leaf_backend_ids);
+
+    const size_t cap = need_nodes + need_nodes / 4;
+    sched->node_backend_ids = (int *) calloc(cap, sizeof(sched->node_backend_ids[0]));
+    sched->leaf_backend_ids = (int *) calloc(cap, sizeof(sched->leaf_backend_ids[0]));
+    sched->prev_node_backend_ids = (int *) calloc(cap, sizeof(sched->prev_node_backend_ids[0]));
+    sched->prev_leaf_backend_ids = (int *) calloc(cap, sizeof(sched->prev_leaf_backend_ids[0]));
+    sched->nodes_cap = cap;
+    GGML_ASSERT(sched->node_backend_ids != NULL && sched->leaf_backend_ids != NULL &&
+                sched->prev_node_backend_ids != NULL && sched->prev_leaf_backend_ids != NULL);
+}
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    ggml_sched_ensure_arrays(sched, graph->n_nodes, graph->n_leafs);
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -1759,13 +1833,22 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     ggml_backend_sched_find_hosted_moe(sched, graph);
 
+    ggml_free(sched->ctx);
+    sched->ctx = nullptr;
+
+    const size_t context_buffer_need = ggml_sched_context_buffer_size_for(graph->n_nodes, graph->n_leafs);
+    if (sched->context_buffer_size < context_buffer_need) {
+        ggml_sched_context_buffer_free(sched->context_buffer);
+        sched->context_buffer = ggml_sched_context_buffer_alloc(context_buffer_need);
+        sched->context_buffer_size = context_buffer_need;
+        GGML_ASSERT(sched->context_buffer != NULL);
+    }
+
     struct ggml_init_params params = {
         /* .mem_size =   */ sched->context_buffer_size,
         /* .mem_buffer = */ sched->context_buffer,
         /* .no_alloc =   */ true
     };
-
-    ggml_free(sched->ctx);
 
     sched->ctx = ggml_init(params);
     if (sched->ctx == NULL) {
@@ -1774,8 +1857,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // scratch tensors set by a previous split of this graph lived in the context just reset (add_scratch)
     for (int i = 0; i < graph->n_nodes; i++) {
-        const char * src = (const char *) graph->nodes[i]->src[GGML_SCHED_SCRATCH_SRC];
-        if (src >= (const char *) sched->context_buffer && src < (const char *) sched->context_buffer + sched->context_buffer_size) {
+        if (graph->nodes[i]->src[GGML_SCHED_SCRATCH_SRC] != nullptr) {
             graph->nodes[i]->src[GGML_SCHED_SCRATCH_SRC] = nullptr;
         }
         // and the memory a backend made a node take (GGML_SCHED_ALIAS_SRC): decided again by this split's graph_optimize
@@ -3645,18 +3727,18 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_backend_ids = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies      = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
 
-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
-    sched->leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
-    sched->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_node_backend_ids[0]));
-    sched->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_leaf_backend_ids[0]));
+    // the four *_backend_ids arrays are sized by ggml_sched_ensure_arrays on the first split_graph
+    sched->node_backend_ids      = nullptr;
+    sched->leaf_backend_ids      = nullptr;
+    sched->prev_node_backend_ids = nullptr;
+    sched->prev_leaf_backend_ids = nullptr;
+    sched->nodes_cap             = 0;
 
     sched->debug_graph_size = 0;
     sched->debug_prev_graph_size = 0;
 
-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
-    sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+    sched->context_buffer_size = 0;
+    sched->context_buffer = nullptr;
 
     const int initial_splits_capacity = 16;
     sched->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(sched->splits[0]));
@@ -3953,7 +4035,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->leaf_backend_ids);
     free(sched->prev_node_backend_ids);
     free(sched->prev_leaf_backend_ids);
-    free(sched->context_buffer);
+    ggml_sched_context_buffer_free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
     delete sched->moe_hosted;
@@ -3980,6 +4062,8 @@ static void ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backen
     std::swap(sched->graph_inputs_capacity, p->graph_inputs_capacity);
     std::swap(sched->ctx,                   p->ctx);
     std::swap(sched->context_buffer,        p->context_buffer);
+    std::swap(sched->context_buffer_size,   p->context_buffer_size);
+    std::swap(sched->nodes_cap,             p->nodes_cap);
     std::swap(sched->moe_hosted,            p->moe_hosted);
     std::swap(sched->moe_hosted_ring_rows,  p->moe_hosted_ring_rows);
     std::swap(sched->moe_prompt_graph,      p->moe_prompt_graph);
@@ -3992,14 +4076,19 @@ static void ggml_backend_sched_plan_swap(ggml_backend_sched_t sched, ggml_backen
 // the arrays of a plan, sized as ggml_backend_sched_new sizes the scheduler's
 static void ggml_backend_sched_plan_arrays(ggml_backend_sched_t sched, ggml_backend_sched_plan * p) {
     const size_t graph_size = sched->graph_size_max;
+
+    const struct ggml_cgraph * g = sched->plan_key;
+    GGML_ASSERT(g != nullptr);
     p->hash_set              = ggml_hash_set_new(graph_size);
     p->hv_tensor_backend_ids = (int *) malloc(p->hash_set.size * sizeof(p->hv_tensor_backend_ids[0]));
     p->hv_tensor_copies      = (ggml_tensor **) malloc(p->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-    const size_t nodes_size = graph_size + graph_size*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    p->node_backend_ids      = (int *) calloc(nodes_size, sizeof(int));
-    p->leaf_backend_ids      = (int *) calloc(nodes_size, sizeof(int));
-    p->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(int));
-    p->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(int));
+    const size_t arrays_n = (size_t) (g->n_nodes + g->n_leafs);
+    const size_t nodes_size  = arrays_n * (1 + GGML_SCHED_MAX_SPLIT_INPUTS*2);
+    p->node_backend_ids      = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->leaf_backend_ids      = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->prev_node_backend_ids = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->prev_leaf_backend_ids = nodes_size ? (int *) calloc(nodes_size, sizeof(int)) : nullptr;
+    p->nodes_cap             = nodes_size;
     p->graph = {};
     p->splits_capacity = 16;
     p->splits = (ggml_backend_sched_split *) calloc(p->splits_capacity, sizeof(p->splits[0]));
@@ -4008,7 +4097,9 @@ static void ggml_backend_sched_plan_arrays(ggml_backend_sched_t sched, ggml_back
     p->graph_inputs = (struct ggml_tensor **) calloc(p->graph_inputs_capacity, sizeof(struct ggml_tensor *));
     p->n_graph_inputs = 0;
     p->ctx = nullptr;
-    p->context_buffer = (char *) malloc(sched->context_buffer_size);
+    p->context_buffer_size = ggml_sched_context_buffer_size_for(g->n_nodes, g->n_leafs);
+    p->context_buffer      = ggml_sched_context_buffer_alloc(p->context_buffer_size);
+    GGML_ASSERT(p->context_buffer != nullptr);
     p->moe_hosted = nullptr;
     p->is_alloc = false;
     p->is_reset = false;   // the hash arrays are filled by the next reset
@@ -4030,7 +4121,7 @@ static void ggml_backend_sched_plan_free(ggml_backend_sched_plan * p) {
         free(p->leaf_backend_ids);
         free(p->prev_node_backend_ids);
         free(p->prev_leaf_backend_ids);
-        free(p->context_buffer);
+        ggml_sched_context_buffer_free(p->context_buffer);
         free(p->graph.nodes);
         free(p->graph.leafs);
         delete p->moe_hosted;
@@ -4469,10 +4560,15 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
         // GGML_CUDA_MOE_RING_PREFILL=MiB (more than 1): the prompt's expert ring in two zones of half that each, instead
         // of the prefetch's slots (the cache keeps the rest)
         static const long ring_mib = getenv("GGML_CUDA_MOE_RING_PREFILL") ? atol(getenv("GGML_CUDA_MOE_RING_PREFILL")) : 0;
-        // for a packed model only (the ring takes nothing else): an unpacked one keeps the prefetch's slots
+        // for a model whose layers the ring takes (packed, or unpacked: ggml_sched_ring_layer): another keeps the
+        // prefetch's slots
+        // and only experts with a gate: the ring declines gateless ones (NemoChonk), which then lost the slots (RX 6800,
+        // 9,500 tokens: 1140 -> 820 t/s)
         bool packed = false;
-        for (const ggml_tensor * node : experts) {
-            packed = packed || ggml_sched_packed_expert_step(node->src[0]) != 0;
+        for (int i = 0; i < graph->n_nodes && !packed; i++) {
+            const ggml_tensor * glu = graph->nodes[i];
+            packed = glu->op == GGML_OP_GLU && glu->src[0] && glu->src[1] && glu->src[0]->op == GGML_OP_MUL_MAT_ID &&
+                glu->src[1]->op == GGML_OP_MUL_MAT_ID && ggml_sched_ring_layer(glu->src[0]->src[0]);
         }
         if (ring_mib > 1 && packed && (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable())) {
             sched->prefetch_slot_bytes = GGML_PAD((size_t) ring_mib << 19, 4096);   // half, 4 KiB aligned

@@ -6984,6 +6984,46 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
 }
 
 // GGML_OP_MUL_MAT
+// GGML_OP_MUL_MAT over weights read cold (perf): n_mat distinct matrices (more than the GPU's last-level cache, e.g. the
+// 96 MB Infinity Cache of a 7900 XTX) times one activation, summed; one graph a run, so us/run is the n_mat products
+// (and n_mat - 1 small adds). test_mul_mat repeats one matrix, whose weights then stay in that cache
+struct test_mul_mat_cold : public test_case {
+    const ggml_type type_a;
+    const int64_t m, n, k;
+    const int n_mat;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_COLD";
+    }
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, n, k, n_mat);
+    }
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 1000ull * 1000 * 1000 * 1000 * 1000;   // one run a graph (perf_eval: target / op_flops + 1)
+    }
+    test_mul_mat_cold(ggml_type type_a = GGML_TYPE_Q4_K, int64_t m = 19968, int64_t n = 1, int64_t k = 6656, int n_mat = 8)
+        : type_a(type_a), m(m), n(n), k(k), n_mat(n_mat) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = nullptr;
+        for (int i = 0; i < n_mat; ++i) {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_set_param(a);
+            ggml_tensor * mm = ggml_mul_mat(ctx, a, b);
+            out = out ? ggml_add(ctx, out, mm) : mm;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;
@@ -14004,6 +14044,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // one query and a verification's few over a quantized cache with a wide GQA (Glimmer: D 128, 2 KV heads, GQA 16):
+    // RDNA3 takes the tile kernel for one query from 1024 cells (GGML_CUDA_FA_QGQA_TILE_MIN)
+    for (int kv : { 1024, 4096, }) {
+        for (int nb : { 1, 2, 4, }) {
+            for (bool kv_view : { true, false }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                                                                GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, kv_view));
+            }
+        }
+    }
+
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
     for (int kv : { 1024, 2048, }) {
@@ -14734,6 +14785,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // Muse Glimmer 1.5 30B FFN at decode and DFlash verify widths (n_embd 6656, n_ff 19968, Q4_K):
+    // gate/up (m = 19968, k = 6656) and down (m = 6656, k = 19968)
+    for (int64_t cols : { 1, 4, 8, 16, 32 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 19968, cols, 6656, { 1, 1 }, { 1, 1 }));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6656, cols, 19968, { 1, 1 }, { 1, 1 }));
+    }
+    // Glimmer's Q4_K products with the weights read cold (at least ~400 MB of distinct matrices a graph): gate/up, down,
+    // Q, O, K/V and the output head (m x k), at 1 - 16 columns
+    for (auto [m, k] : { std::pair<int64_t, int64_t>{19968, 6656}, {6656, 19968}, {4096, 6656}, {6656, 4096}, {256, 6656}, {202048, 6656} }) {
+        const double mb = (double) m * k * 144 / 256 / 1e6;
+        const int n_mat = std::min(40, std::max(2, (int) (400.0 / mb + 0.999)));   // K/V: 40 x 0.96 MB (128 tensors a test), in cache
+        for (int64_t cols : { 1, 2, 3, 4, 5, 6, 7, 8, 12, 16 }) {
+            test_cases.emplace_back(new test_mul_mat_cold(GGML_TYPE_Q4_K, m, cols, k, n_mat));
+        }
+    }
+    // Glimmer's DFlash drafter block (16 rows): the target's vocabulary head and the selector's top-16
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 202048, 16, 6656, { 1, 1 }, { 1, 1 }));
+    }
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 202048, 16, 1, 1 }, 16));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 256, 16, 6656, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1664, 16, 6656, { 1, 1 }, { 1, 1 }));
+    // Glimmer's full-attention layers at decode / verify widths (D 128, 2 KV heads, GQA 16), the launcher's K q8_0 /
+    // V q4_0 cache against f16 and q8_0 / q8_0
+    for (int64_t kv : { 2304, 8192, 32768, 100352 }) {
+        for (int64_t nb : { 1, 4, 16 }) {
+            for (auto [tk, tv] : { std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, std::pair{GGML_TYPE_F16, GGML_TYPE_F16} }) {
+                for (bool kv_view : { true, false }) {   // a view of the cache, the whole cache (contiguous: the server's)
+                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, tk, tv, {0, 1, 2, 3}, kv_view));
+                }
+            }
+        }
+    }
     // QSA decode at a verification of width 5, 65k cells (Qwen4: 16 heads, 2 KV heads; Qwen3.8: 24)
     test_cases.emplace_back(new test_qsa_decode(65536, 16000, 512, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 16));
     test_cases.emplace_back(new test_qsa_decode(65536, 16000, 512, 5, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 24));

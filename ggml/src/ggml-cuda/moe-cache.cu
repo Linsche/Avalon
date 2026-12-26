@@ -660,10 +660,18 @@ struct moe_cache_device {
     char * arena_base = nullptr;
     size_t arena_mapped = 0;                              // bytes mapped
     std::vector<std::pair<char *, size_t>> arena_pieces;   // the registered pieces
+#if defined(_WIN32)
+    std::vector<void *> arena_allocs;                      // VirtualAlloc bases (one per shape)
+    // the mappings of the model files behind the expert tensors: [start, end) is the file from offset
+    struct arena_file { uintptr_t start, end; HANDLE h; uint64_t offset; };
+    std::vector<arena_file> arena_files;
+    std::map<std::wstring, HANDLE> arena_handles;          // files opened with FILE_FLAG_NO_BUFFERING | OVERLAPPED
+#else
     // the mappings of the model files behind the expert tensors: [start, end) is the file from offset, read with O_DIRECT
     struct arena_file { uintptr_t start, end; int fd; uint64_t offset; };
     std::vector<arena_file> arena_files;
     std::map<std::string, int> arena_fds;   // the files opened with O_DIRECT, by path
+#endif
     uint64_t arena_gen = 0;   // bumped by a prefill's lending: a restoration's reads still queued give up
     bool arena_zone_ring = false;   // the zone lent to this prefill served the ring: not restored after it
     std::unique_ptr<moe_arena_readers> arena_readers;   // the CPU path's O_DIRECT reads, in parallel
@@ -3786,7 +3794,7 @@ static void moe_cache_pin_experts(const moe_cache_session & session, moe_cache_d
 // page cache (the default elsewhere: the arena and the direct load read /proc and use O_DIRECT)
 static size_t moe_cache_arena_mb() {
     const char * v = getenv("GGML_CUDA_MOE_ARENA_MB");
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     const size_t dflt = SIZE_MAX;
 #else
     const size_t dflt = 0;
@@ -3810,10 +3818,41 @@ static size_t moe_arena_read_number(const std::string & path, const char * key) 
     return SIZE_MAX;
 }
 
+static size_t moe_cache_total_ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullTotalPhys : SIZE_MAX;
+#elif defined(__linux__)
+    const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
+    return total == SIZE_MAX ? SIZE_MAX : total << 10;
+#else
+    return SIZE_MAX;
+#endif
+}
+
+// driver registration ceiling for host memory: KFD allows RAM - RAM/64 - 1.5 GiB on Linux;
+// Windows WDDM caps GPU-resident shared system memory at 50 % of physical RAM (keep 4 GiB or 1/8 headroom for HIP host buffers)
+static size_t moe_cache_reg_limit_bytes(size_t ram) {
+#if defined(_WIN32)
+    const size_t wddm = ram / 2;
+    const size_t guard = std::min<size_t>((size_t) 4 << 30, ram / 8);
+    return wddm > guard ? wddm - guard : 0;
+#else
+    const size_t cut = ram / 64 + ((size_t) 3 << 29);
+    return ram > cut ? ram - cut : 0;
+#endif
+}
+
 // GGML_CUDA_MOE_ARENA_MB=auto (buun's rule for his RAM tier): the memory free to take now, less a margin
 // (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096): the smaller of MemAvailable and, under every cgroup v2 limit above this
 // process, the limit less what cannot be reclaimed without swap (anonymous, shared, kernel; the page cache can be)
 static size_t moe_cache_room_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (size_t) ms.ullAvailPhys : SIZE_MAX;
+#else
     size_t room = moe_arena_read_number("/proc/meminfo", "MemAvailable:");
     room = room == SIZE_MAX ? SIZE_MAX : room << 10;
     std::ifstream cg("/proc/self/cgroup");
@@ -3837,6 +3876,7 @@ static size_t moe_cache_room_bytes() {
         }
     }
     return room;
+#endif
 }
 
 static size_t moe_cache_arena_margin_mb() {
@@ -3936,6 +3976,56 @@ static void moe_arena_open_files(moe_cache_device & device) {
         }
     }
     device.arena_files = std::move(merged);
+#elif defined(_WIN32)
+    using get_mapped_fn = DWORD (WINAPI *)(HANDLE, LPVOID, LPWSTR, DWORD);
+    static const get_mapped_fn get_mapped = [] {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? (get_mapped_fn) (void *) GetProcAddress(k32, "K32GetMappedFileNameW") : nullptr;
+    }();
+    if (!get_mapped) {
+        return;
+    }
+    for (const auto & t : device.seen_tensors) {
+        const uintptr_t addr = (uintptr_t) t.first;
+        bool known = false;
+        for (const auto & f : device.arena_files) {
+            known = known || (addr >= f.start && addr < f.end);
+        }
+        if (known) {
+            continue;
+        }
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(t.first, &mbi, sizeof(mbi)) || !mbi.AllocationBase) {
+            continue;
+        }
+        wchar_t dev_path[MAX_PATH * 4] = {};
+        const DWORD len = get_mapped(GetCurrentProcess(), mbi.AllocationBase, dev_path, (DWORD) (sizeof(dev_path) / sizeof(dev_path[0]) - 1));
+        if (len == 0) {
+            continue;
+        }
+        std::wstring full_path = std::wstring(L"\\\\?\\GLOBALROOT") + dev_path;
+        auto it = device.arena_handles.find(full_path);
+        if (it == device.arena_handles.end()) {
+            HANDLE h = CreateFileW(full_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileW(full_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OVERLAPPED, nullptr);
+            }
+            it = device.arena_handles.emplace(full_path, h).first;
+        }
+        if (it->second == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        LARGE_INTEGER fsz = {};
+        if (!GetFileSizeEx(it->second, &fsz) || fsz.QuadPart <= 0) {
+            continue;
+        }
+        const uintptr_t base = (uintptr_t) mbi.AllocationBase;
+        device.arena_files.push_back({ base, base + (uintptr_t) fsz.QuadPart, it->second, 0 });
+    }
+    std::sort(device.arena_files.begin(), device.arena_files.end(),
+              [](const moe_cache_device::arena_file & a, const moe_cache_device::arena_file & b) { return a.start < b.start; });
 #else
     GGML_UNUSED(device);
 #endif
@@ -3969,14 +4059,18 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     if (subs.empty()) {
         return;
     }
-    // under KFD's limit for registered memory (RAM - RAM/64 - 1.5 GiB for all processes), less 2 GiB for what ROCm
-    // locks itself (a copy from pageable memory) and the pinned buffers allocated later
+    // under the driver's limit for registered memory (on Linux less 2 GiB for temporary staging and pinned buffers;
+    // on Windows moe_cache_reg_limit_bytes already keeps WDDM headroom under RAM/2)
     {
-        const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
-        if (total != SIZE_MAX) {
-            const size_t ram = total << 10;
-            const size_t kfd = ram - ram / 64 - ((size_t) 3 << 29) - ((size_t) 2 << 30);
-            want = std::min(want, kfd);
+        const size_t ram = moe_cache_total_ram_bytes();
+        if (ram != SIZE_MAX) {
+            const size_t lim = moe_cache_reg_limit_bytes(ram);
+#if defined(_WIN32)
+            const size_t cap = lim;
+#else
+            const size_t cap = lim > ((size_t) 2 << 30) ? lim - ((size_t) 2 << 30) : 0;
+#endif
+            want = std::min(want, cap);
         }
     }
     // the shares by bytes, each at least one layer and a half of its experts (a prefill holds a layer's experts while it
@@ -4012,20 +4106,20 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     if (bytes == 0) {
         return;
     }
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     const int64_t t0 = ggml_time_us();
     moe_arena_open_files(device);
     if (device.arena_files.empty()) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: no model file opened with O_DIRECT, no arena\n", device.physical);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: no model file opened for direct I/O, no arena\n", device.physical);
         return;
     }
+#if defined(__linux__)
     void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d arena: mmap of %zu MiB failed\n", device.physical, bytes >> 20);
         return;
     }
     moe_cache_host_huge_pages(p, bytes);
-    ggml_cuda_set_device(device.logical);
     char * base = (char *) p;
     {
         char * cur = base;
@@ -4034,6 +4128,28 @@ static void moe_cache_arena_create(moe_cache_device & device) {
             cur += x.bytes;
         }
     }
+#else
+    char * base = nullptr;
+    for (sub & x : subs) {
+        void * p = x.bytes > 0 ? VirtualAlloc(nullptr, x.bytes, MEM_RESERVE, PAGE_READWRITE) : nullptr;
+        if (x.bytes > 0 && !p) {
+            for (void * prev : device.arena_allocs) {
+                VirtualFree(prev, 0, MEM_RELEASE);
+            }
+            device.arena_allocs.clear();
+            MOE_CACHE_LOG("[moe-cache] CUDA%d arena: VirtualAlloc reserve of %zu MiB failed\n", device.physical, x.bytes >> 20);
+            return;
+        }
+        if (p) {
+            device.arena_allocs.push_back(p);
+            x.base = (char *) p;
+            if (!base) {
+                base = x.base;
+            }
+        }
+    }
+#endif
+    ggml_cuda_set_device(device.logical);
     // DIAGNOSTIC GGML_CUDA_MOE_ARENA_MAPPED=0: not mapped into the GPU's address space (only SDMA copies read it)
     static const bool mapped = !getenv("GGML_CUDA_MOE_ARENA_MAPPED") || atoi(getenv("GGML_CUDA_MOE_ARENA_MAPPED")) != 0;
     bool refused = false;
@@ -4044,8 +4160,17 @@ static void moe_cache_arena_create(moe_cache_device & device) {
                 continue;
             }
             const size_t n = std::min(x.piece, x.bytes - x.done);
+#if defined(_WIN32)
+            if (!VirtualAlloc(x.base + x.done, n, MEM_COMMIT, PAGE_READWRITE)) {
+                refused = true;
+                break;
+            }
+#endif
             if (cudaHostRegister(x.base + x.done, n, cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0)) != cudaSuccess) {
                 (void) cudaGetLastError();
+#if defined(_WIN32)
+                VirtualFree(x.base + x.done, n, MEM_DECOMMIT);
+#endif
                 refused = true;
                 break;
             }
@@ -4065,9 +4190,11 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     const bool idle = getenv("GGML_CUDA_MOE_ARENA_IDLE") && atoi(getenv("GGML_CUDA_MOE_ARENA_IDLE")) != 0;
     std::string shapes;
     for (sub & x : subs) {
+#if defined(__linux__)
         if (x.done < x.bytes) {
             (void) munmap(x.base + x.done, x.bytes - x.done);   // the refused piece's half-done registration goes with it
         }
+#endif
         const int n = (int) (x.done / x.slot);
         if (n > 0) {
             auto a = std::make_unique<moe_expert_arena>();
@@ -4096,12 +4223,23 @@ static void moe_cache_arena_create(moe_cache_device & device) {
         }
         device.arena_pieces.clear();
         device.arenas.clear();
+#if defined(__linux__)
         (void) munmap(base, bytes);
-        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: nothing registered (KFD's system memory limit)\n", device.physical);
+#else
+        for (void * p : device.arena_allocs) {
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+        device.arena_allocs.clear();
+#endif
+        MOE_CACHE_LOG("[moe-cache] CUDA%d arena: nothing registered (driver system memory limit)\n", device.physical);
         return;
     }
     device.arena_base = base;
+#if defined(_WIN32)
+    device.arena_mapped = done;
+#else
     device.arena_mapped = bytes;
+#endif
     static const int n_readers = getenv("GGML_CUDA_MOE_ARENA_READERS") ? std::max(1, atoi(getenv("GGML_CUDA_MOE_ARENA_READERS"))) : 8;
     device.arena_readers.reset(new moe_arena_readers(n_readers));
     if (moe_arena_restore_prompt() && !g_prefill_counts.load() && !device.layers.empty()) {
@@ -4122,7 +4260,7 @@ static void moe_cache_arena_create(moe_cache_device & device) {
     }
     MOE_CACHE_LOG("[moe-cache] CUDA%d arena: %d slots (%zu MiB of %zu asked, %.0f MiB hold every expert) registered in %.2f s%s: %s\n",
             device.physical, n_slots, done >> 20, want >> 20, need / 1048576.0, (ggml_time_us() - t0) / 1e6,
-            refused ? " (KFD's system memory limit reached)" : "", shapes.c_str());
+            refused ? " (driver registration limit reached)" : "", shapes.c_str());
 #else
     GGML_UNUSED(device);
 #endif
@@ -4134,14 +4272,21 @@ static void moe_cache_arena_free(moe_cache_device & device) {
     if (int * d = g_prefill_counts.exchange(nullptr)) {
         (void) cudaFree(d);
     }
-#if defined(__linux__)   // the arena is Linux-only: no file is opened elsewhere, and close() is not declared on Windows (#33)
+#if defined(_WIN32)
+    for (const auto & f : device.arena_handles) {
+        if (f.second != INVALID_HANDLE_VALUE) {
+            CloseHandle(f.second);
+        }
+    }
+    device.arena_handles.clear();
+#elif defined(__linux__)
     for (const auto & f : device.arena_fds) {
         if (f.second >= 0) {
             close(f.second);
         }
     }
-#endif
     device.arena_fds.clear();
+#endif
     device.arena_files.clear();
     if (!device.arena_base) {
         return;
@@ -4168,6 +4313,11 @@ static void moe_cache_arena_free(moe_cache_device & device) {
     device.arena_pieces.clear();
 #if defined(__linux__)
     (void) munmap(device.arena_base, device.arena_mapped);
+#elif defined(_WIN32)
+    for (void * p : device.arena_allocs) {
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+    device.arena_allocs.clear();
 #endif
     device.arena_base = nullptr;
     device.arenas.clear();
@@ -4216,13 +4366,21 @@ static int moe_arena_ranges(const moe_cache_job & j, const moe_cache_pool & p, c
 // the page-aligned span around it, the slot's part[] at its first byte. False on any failure (the slot is then aborted)
 static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & ar, int s, const moe_cache_job & j,
                                 const moe_cache_pool & p) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     const char * src[MOE_ROLES];
     size_t n[MOE_ROLES];
     const int nr = moe_arena_ranges(j, p, src, n);
     char * cur = ar.ptr(s);
     char * const end = cur + ar.slot_bytes;
     const char * part[MOE_ROLES] = {};
+#if defined(_WIN32)
+    struct win_ev {
+        HANDLE h;
+        win_ev() : h(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        ~win_ev() { if (h) CloseHandle(h); }
+    };
+    thread_local win_ev ev;
+#endif
     for (int r = 0; r < nr; r++) {
         const uintptr_t a = (uintptr_t) src[r];
         auto f = std::upper_bound(d.arena_files.begin(), d.arena_files.end(), a,
@@ -4236,8 +4394,17 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
         if (f == d.arena_files.begin() || a + n[r] > (--f)->end) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1) < 4) {
-                GGML_LOG_WARN("[moe-cache] arena: read of %p (%zu bytes) failed: in no model file opened with O_DIRECT\n",
-                              (const void *) a, n[r]);
+                // the nearest file mappings: an address just past one (a file's last expert) or far from all (an expert id
+                // out of range, a NaN router) tell two different stories
+                const auto nx = std::upper_bound(d.arena_files.begin(), d.arena_files.end(), a,
+                                                 [](uintptr_t x, const moe_cache_device::arena_file & y) { return x < y.start; });
+                const auto * lo = nx != d.arena_files.begin() ? &*(nx - 1) : nullptr;
+                const auto * hi = nx != d.arena_files.end() ? &*nx : nullptr;
+                GGML_LOG_WARN("[moe-cache] arena: read of %p (%zu bytes, role %d of %d) failed: in no model file opened for "
+                              "direct I/O (%zu files; below: %p-%p, %+lld bytes past its end; above: %p)\n",
+                              (const void *) a, n[r], r, nr, d.arena_files.size(),
+                              lo ? (const void *) lo->start : nullptr, lo ? (const void *) lo->end : nullptr,
+                              lo ? (long long) (a + n[r]) - (long long) lo->end : 0LL, hi ? (const void *) hi->start : nullptr);
             }
             return false;
         }
@@ -4254,6 +4421,43 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
             return false;
         }
         size_t got = 0;
+#if defined(_WIN32)
+        DWORD last_err = 0;
+        while (got < len) {
+            OVERLAPPED ov = {};
+            const uint64_t pos = aligned + got;
+            ov.Offset = (DWORD) (pos & 0xFFFFFFFFu);
+            ov.OffsetHigh = (DWORD) (pos >> 32);
+            ov.hEvent = ev.h;
+            ResetEvent(ev.h);
+            DWORD nread = 0;
+            const DWORD to_read = (DWORD) std::min<size_t>(len - got, (size_t) 1 << 30);
+            BOOL ok = ReadFile(f->h, cur + got, to_read, &nread, &ov);
+            if (!ok) {
+                last_err = GetLastError();
+                if (last_err == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(f->h, &ov, &nread, TRUE);
+                    if (!ok) {
+                        last_err = GetLastError();
+                    }
+                } else if (last_err == ERROR_HANDLE_EOF) {
+                    break;
+                }
+            }
+            if (!ok || nread == 0) {
+                break;
+            }
+            got += (size_t) nread;
+        }
+        if (got < lead + n[r]) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 4) {
+                GGML_LOG_WARN("[moe-cache] arena: read of %p failed: %zu of %zu bytes at file offset %llu (err %lu)\n",
+                              (const void *) a, got, lead + n[r], (unsigned long long) aligned, (unsigned long) last_err);
+            }
+            return false;
+        }
+#else
         while (got < len) {
             const ssize_t k = pread(f->fd, cur + got, len - got, (off_t) (aligned + got));
             if (k < 0 && errno == EINTR) {
@@ -4272,6 +4476,7 @@ static bool moe_arena_load_impl(const moe_cache_device & d, moe_expert_arena & a
             }
             return false;
         }
+#endif
         part[r] = cur + lead;
         cur += len;
     }
@@ -4352,12 +4557,11 @@ static moe_ram_mode moe_cache_experts_fit(moe_cache_session & session, moe_cache
         bytes += r.second > b ? r.second - b : 0;
         end = std::max(end, r.second);
     }
-    const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
-    if (total == SIZE_MAX) {
+    const size_t ram = moe_cache_total_ram_bytes();
+    if (ram == SIZE_MAX) {
         return MOE_RAM_ARENA;
     }
-    const size_t ram = total << 10;
-    const size_t kfd = ram - ram / 64 - ((size_t) 3 << 29);
+    const size_t kfd = moe_cache_reg_limit_bytes(ram);
     std::lock_guard<std::mutex> ram_lock(g_ram_plan_mu);
     moe_ram_plan & plan = g_ram_plan;
     const bool first = !plan.decided;
@@ -4379,8 +4583,16 @@ static moe_ram_mode moe_cache_experts_fit(moe_cache_session & session, moe_cache
     device.arena_quota = c.mode == MOE_RAM_ARENA && plan.n_devices > 1 && plan.total != 0 ? c.quota : SIZE_MAX;
     if (plan.n_devices <= 1 || plan.total == 0) {
         const size_t room = room_raw == SIZE_MAX ? 0 : (room_raw > reserve_one ? room_raw - reserve_one : 0);
+#if defined(_WIN32)
+        // Windows refuses hipHostRegister on read-only file mappings (Avalon#47): always use the VirtualAlloc arena
+        MOE_CACHE_LOG("[moe-cache] CUDA%d experts: %zu MiB, room %zu MiB, limit ~%zu MiB: the arena\n", device.physical,
+                bytes >> 20, room >> 20, kfd >> 20);
+        g_experts_all_in_ram = 0;
+        return MOE_RAM_ARENA;
+#else
         MOE_CACHE_LOG("[moe-cache] CUDA%d experts: %zu MiB, room %zu MiB, KFD limit ~%zu MiB: %s\n", device.physical,
                 bytes >> 20, room >> 20, kfd >> 20, c.mode == MOE_RAM_PIN_ALL ? "registered in place, read with O_DIRECT" : "the arena");
+#endif
     } else {
         if (first) {
             MOE_CACHE_LOG("[moe-cache] host RAM for the experts of %d cards: %zu MiB in all, room %zu MiB, reserve %zu MiB, "
@@ -4436,9 +4648,17 @@ static void moe_cache_build_pending(
         const char * d = getenv("GGML_CUDA_MOE_PIN_DIRECT");
         device.pin_direct = d && atoi(d) != 0;
         if (moe_cache_arena_mb() == SIZE_MAX && moe_cache_pin_enabled()) {
-            device.pin_direct = moe_cache_experts_fit(session, device) != MOE_RAM_ARENA;
-            device.arena_off = device.pin_direct;
-            device.pin_off = !device.pin_direct;
+            const bool fit_pin = moe_cache_experts_fit(session, device) != MOE_RAM_ARENA;
+#if defined(_WIN32)
+            GGML_UNUSED(fit_pin);
+            device.pin_direct = false;
+            device.arena_off = false;
+            device.pin_off = true;
+#else
+            device.pin_direct = fit_pin;
+            device.arena_off = fit_pin;
+            device.pin_off = !fit_pin;
+#endif
         }
     }
     if (share_host) {
@@ -6934,14 +7154,25 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         if (a >= 0) {
             arena_held.push_back({ar, a});
         }
-        for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+        const char * src0 = a >= 0 ? ar->slots[a].part[0] : (const char *) layer.tensor[0] + (size_t) expert * layer.stride[0];
+        bool whole = true;
+        for (int r = 0; r < MOE_ROLES; r++) {
             const char * src = a >= 0 ? ar->slots[a].part[r] : (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
-            const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
-            err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
-                                  cudaMemcpyHostToDevice, moe_cache_zone_stream);
-            if (err == cudaSuccess && pool.role_pad[r] && !follows) {
-                err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+            whole = whole && layer.stride[r] == pool.expert_size && src == src0 + pool.role_offset[r];
+        }
+        // the last expert's pad is past its tensor: read whole only from an arena slot
+        if (whole && (a >= 0 || expert + 1 < layer.n_expert)) {
+            err = cudaMemcpyAsync(dst, src0, pool.expert_size, cudaMemcpyHostToDevice, moe_cache_zone_stream);
+        } else {
+            for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+                const char * src = a >= 0 ? ar->slots[a].part[r] : (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
+                const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
+                err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
                                       cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                if (err == cudaSuccess && pool.role_pad[r] && !follows) {
+                    err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+                                          cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                }
             }
         }
         moe_cache_slot & slot = pool.slots[s];
@@ -7003,11 +7234,10 @@ static void moe_cache_host_experts(void * opaque, size_t bytes, int n_devices) {
     }
     // one card: its decision (moe_cache_experts_fit's rule) predicted now, before the first graph is built, so that the
     // graph and the scheduler choose the prefetch from the start on a machine whose RAM does not hold every expert
-    const size_t total = moe_arena_read_number("/proc/meminfo", "MemTotal:");
+    const size_t ram = moe_cache_total_ram_bytes();
     const size_t room_raw = moe_cache_room_bytes();
-    if (n_devices <= 1 && bytes > 0 && total != SIZE_MAX && room_raw != SIZE_MAX && g_experts_all_in_ram.load() < 0) {
-        const size_t ram = total << 10;
-        const size_t kfd = ram - ram / 64 - ((size_t) 3 << 29);
+    if (n_devices <= 1 && bytes > 0 && ram != SIZE_MAX && room_raw != SIZE_MAX && g_experts_all_in_ram.load() < 0) {
+        const size_t kfd = moe_cache_reg_limit_bytes(ram);
         const size_t reserve_one = moe_ram_reserve_bytes(1, moe_cache_arena_margin_mb(), 0, 0);
         const size_t room = room_raw > reserve_one ? room_raw - reserve_one : 0;
         if (!(bytes + ((size_t) 1 << 30) <= kfd && bytes <= room)) {
@@ -11378,6 +11608,14 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
     // the kernel copy)
     const uint32_t mode = __atomic_load_n(&st->h_mail->dev, __ATOMIC_RELAXED);
     st->device->moe4 = mode != 0;   // read by moe_hosted_plan and moe_hosted_admit_deferred
+    // an expert id out of range (a router fed with NaN: no expert found) would be read past the layer's weights, by the
+    // CPU (the arena's "in no model file" warning) and by the card (a page fault): stop here and say it
+    for (int r = 0; r < rows; r++) {
+        if ((uint32_t) layer->h_ids[r] >= (uint32_t) layer->gate_w->ne[2]) {
+            GGML_ABORT("[moe-cache] %s: expert id %d (row %d of %d) not in [0, %lld): the router chose no valid expert "
+                       "(NaN logits?)", layer->gate_w->name, layer->h_ids[r], r, rows, (long long) layer->gate_w->ne[2]);
+        }
+    }
     int n_cpu = moe_hosted_plan(*st, *layer, layer->h_ids, rows, layer->h_plan, cpu_rows.data(), &layer->h_flags[0], seq);
     // DIAGNOSTIC GGML_CUDA_MOE_PLAN_TAIL=0: the plan's bookkeeping right after it, before the CPU rows (as before 18 Nov.)
     static const bool tail_late = !getenv("GGML_CUDA_MOE_PLAN_TAIL") || atoi(getenv("GGML_CUDA_MOE_PLAN_TAIL")) != 0;
@@ -11931,6 +12169,72 @@ static double moe_cache_pcie_bytes_per_us(int physical, std::string & desc) {
 #endif
 }
 
+// short H2D pinned copy probe when PCIe capabilities and preload timing are unavailable (e.g. Windows without ranking)
+static double moe_cache_probe_pcie_rate(const moe_cache_device & device, std::string & desc) {
+    ggml_cuda_set_device(device.logical);
+    constexpr size_t chunk = (size_t) 16 << 20;
+    constexpr int iters = 4;
+    void * d_buf = nullptr;
+    void * h_buf = nullptr;
+    if (cudaMalloc(&d_buf, chunk) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0.0;
+    }
+    const void * src = nullptr;
+    for (const auto & r : device.pinned) {
+        if (r.second > r.first && (r.second - r.first) >= chunk) {
+            src = (const void *) r.first;
+            break;
+        }
+    }
+    if (!src) {
+        for (const auto & p : device.arena_pieces) {
+            if (p.first && p.second >= chunk) {
+                src = p.first;
+                break;
+            }
+        }
+    }
+    if (!src) {
+        if (cudaMallocHost(&h_buf, chunk) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaFree(d_buf);
+            return 0.0;
+        }
+        memset(h_buf, 0, chunk);
+        src = h_buf;
+    }
+    cudaStream_t st = nullptr;
+    double rate = 0.0;
+    if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess) {
+        if (cudaMemcpyAsync(d_buf, src, chunk, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+            cudaStreamSynchronize(st) == cudaSuccess) {
+            const int64_t t0 = ggml_time_us();
+            bool ok = true;
+            for (int k = 0; k < iters && ok; k++) {
+                ok = cudaMemcpyAsync(d_buf, src, chunk, cudaMemcpyHostToDevice, st) == cudaSuccess;
+            }
+            ok = ok && cudaStreamSynchronize(st) == cudaSuccess;
+            const int64_t us = ggml_time_us() - t0;
+            if (ok && us > 0) {
+                rate = (double) (chunk * iters) / (double) us;
+                char text[128];
+                snprintf(text, sizeof(text), "%.2f GB/s measured by a %zu MiB pinned H2D probe", rate / 1000.0, (chunk * iters) >> 20);
+                desc = text;
+            }
+        }
+        (void) cudaGetLastError();
+        (void) cudaStreamDestroy(st);
+    } else {
+        (void) cudaGetLastError();
+    }
+    if (h_buf) {
+        (void) cudaFreeHost(h_buf);
+    }
+    (void) cudaFree(d_buf);
+    return rate;
+}
+
 // the copy rate of a card's link, bytes per microsecond: the preload's (GiB of experts copied from host memory at start,
 // measured once, already done: the link as it is, a slot or a host that halves it included), else the link's
 // capabilities (moe_cache_pcie_bytes_per_us) when they are known and the measure is not well below them. GGML_CUDA_MOE_PCIE_MEASURED=0: the
@@ -11939,6 +12243,9 @@ static double moe_cache_link_rate(const moe_cache_device & device, std::string &
     const double caps = moe_cache_pcie_bytes_per_us(device.physical, desc);
     static const bool use_measured = !getenv("GGML_CUDA_MOE_PCIE_MEASURED") || atoi(getenv("GGML_CUDA_MOE_PCIE_MEASURED")) != 0;
     if (!use_measured || device.preload_bytes < ((size_t) 1 << 30) || device.preload_us <= 0) {
+        if (caps <= 0.0 && use_measured) {
+            return moe_cache_probe_pcie_rate(device, desc);
+        }
         return caps;
     }
     // the measured rate replaces the capabilities' only when well below them (a link that does not give what it reads,
@@ -12006,6 +12313,38 @@ static int moe_hosted_default_threads() {
                 n = std::min(n, std::max(1, (int) (quota / period)));
             }
             return n;
+        }
+    }
+#elif defined(_WIN32)
+    DWORD len = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len) &&
+            GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0) {
+        std::vector<char> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
+            DWORD_PTR proc_mask = 0, sys_mask = 0;
+            const bool has_aff = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0;
+            int cores = 0;
+            for (DWORD off = 0; off < len;) {
+                const auto * info = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *) (buf.data() + off);
+                if (info->Relationship == RelationProcessorCore) {
+                    bool active = !has_aff;
+                    for (WORD g = 0; g < info->Processor.GroupCount && !active; g++) {
+                        if (info->Processor.GroupMask[g].Group == 0 && (info->Processor.GroupMask[g].Mask & proc_mask) != 0) {
+                            active = true;
+                        }
+                    }
+                    if (active) {
+                        cores++;
+                    }
+                }
+                if (info->Size == 0) {
+                    break;
+                }
+                off += info->Size;
+            }
+            if (cores > 0) {
+                return cores;
+            }
         }
     }
 #endif
@@ -13090,15 +13429,23 @@ static void moe_ring_cpu_to_f16(const float * src, uint16_t * dst, int64_t n) {
 }
 #endif
 
+// GGML_CUDA_MOE_RING_UNPACKED=0: the prefill ring for packed layers only (ggml_cuda_moe_ring_block)
+bool ggml_cuda_moe_ring_unpacked() {
+    static const bool on = getenv("GGML_CUDA_MOE_RING_UNPACKED") && atoi(getenv("GGML_CUDA_MOE_RING_UNPACKED")) != 0;
+    return on;
+}
+
 bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     static const bool ring_prefill = getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
     if (!ring_prefill || !moe_cache_ring_usable() || node->op != GGML_OP_MUL_MAT_ID || !node->src[2] || node->src[2]->ne[1] < 128 || !node->src[0]->buffer ||
             !ggml_backend_buffer_is_host(node->src[0]->buffer)) {
         return false;
     }
-    // a packed layer only (its experts a row apart, more than this tensor's bytes): the ring block takes nothing else
-    // and the whole-layer copy that replaced it does not fit a card the cache fills (#49)
-    if (node->src[0]->nb[2] <= node->src[0]->nb[1]*node->src[0]->ne[1]) {
+    // a packed layer (its experts a row apart, more than this tensor's bytes), or an unpacked one when the ring takes
+    // it (its experts one after the other): the whole-layer copy that replaced a declined block does not fit a card the
+    // cache fills (#49)
+    if (node->src[0]->nb[2] < node->src[0]->nb[1]*node->src[0]->ne[1] ||
+            (node->src[0]->nb[2] == node->src[0]->nb[1]*node->src[0]->ne[1] && !ggml_cuda_moe_ring_unpacked())) {
         return false;
     }
     if (node->src[2]->ne[0] * node->src[2]->ne[1] > moe_hosted_max_rows() || node->src[2]->ne[1] > moe_hosted_tokens_max) {
@@ -13188,15 +13535,18 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         gp_l = -1;
     }
     const int64_t n_expert = w[0]->ne[2];
-    const size_t stride = w[0]->nb[2];
+    size_t stride = w[0]->nb[2];
     const char * lo = nullptr;
+    bool packed = true;
     for (const ggml_tensor * t : w) {
-        if (t->nb[2] != stride || t->ne[2] != n_expert || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+        if (t->ne[2] != n_expert || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
             return 0;
         }
+        packed = packed && t->nb[2] == stride;
         lo = lo ? std::min(lo, (const char *) t->data) : (const char *) t->data;
     }
     size_t role_off[3];
+    size_t role_bytes[3];   // an expert's bytes of each tensor
     // the bytes of an expert's row its three parts cover: the row's tail past them is the margin MMQ reads past the
     // down's last row (256 B), which for a layer's last expert lies past its tensors, maybe outside the registered
     // memory (blk.22 of the IQ3_KS hybrid: invalid argument from the copy, CUDA and HIP): that one copies its parts
@@ -13204,12 +13554,38 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     size_t span = 0;
     for (int k = 0; k < 3; k++) {
         role_off[k] = (const char *) w[k]->data - lo;
+        role_bytes[k] = w[k]->nb[1]*w[k]->ne[1];
         // a packed layer: the three parts within one row of `stride` bytes
-        if (role_off[k] + w[k]->nb[1]*w[k]->ne[1] > stride) {
+        packed = packed && role_off[k] + role_bytes[k] <= stride;
+        span = std::max(span, role_off[k] + role_bytes[k]);
+    }
+    // An unpacked layer (three tensors, each expert's rows after the previous expert's: Unsloth's UD quants, any GGUF not
+    // rewritten by scripts/pack-experts.py): its entry in the ring laid out as the cache's (each part at a multiple of
+    // 256 bytes, followed by what MMQ reads past its last row, moe_cache_role_pad), filled by three copies (one a part)
+    // for a run of experts. Before, the ring took packed layers only and an unpacked model kept the prefetch (#49): its
+    // prompt copied each layer's expert tensors whole into the compute buffer, summed no down, and reserved the down's
+    // [n_embd, n_used, n_tokens] products (Qwen4-35B-A3B UD-Q4_K_XL at -ub 32768: 5315 MiB lent at the first prompt).
+    // GGML_CUDA_MOE_RING_UNPACKED=0: packed layers only (and ggml_cuda_moe_ring_takes declines the others)
+    if (!packed) {
+        if (!ggml_cuda_moe_ring_unpacked()) {
             return 0;
         }
-        span = std::max(span, role_off[k] + w[k]->nb[1]*w[k]->ne[1]);
+        size_t off = 0;
+        for (int k = 0; k < 3; k++) {
+            if (w[k]->nb[2] != role_bytes[k]) {   // the experts of a tensor one after the other
+                return 0;
+            }
+            role_off[k] = off;
+            off += GGML_PAD(role_bytes[k] + moe_cache_role_pad(w[k]->type, w[k]->ne[0]), 256);
+        }
+        stride = off;
+        span = stride;
+        lo = nullptr;
     }
+    // an expert's part k in host memory (an arena's row src_row, read for a packed layer only, else the mapping)
+    const auto host_part = [&](const char * row, int64_t e, int k) -> const char * {
+        return packed ? (row ? row : lo + (size_t) e*stride) + role_off[k] : (const char *) w[k]->data + (size_t) e*role_bytes[k];
+    };
     // GGML_CUDA_MOE_RING_GROUP=G: the experts of a group (128 by default): a larger group, fewer launches and fewer idle
     // SMs in each launch's last wave, against a ring that must hold a group and later reads of a group's first copies.
     // RX 7900 XT, prompts of 32k / 131k tokens, the FP16 kernels: -ub 9536 2288 / 2245 t/s (32) -> 2357 / 2311 (64);
@@ -13271,7 +13647,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     // tensors are registered in place, and as a last resort (zone full, read failed), counted.
     std::vector<const char *> src_row(n_expert, nullptr);
     static const bool ring_ahead = !getenv("GGML_CUDA_MOE_RING_AHEAD") || atoi(getenv("GGML_CUDA_MOE_RING_AHEAD")) != 0;
-    if (ring_ahead && !device->arenas.empty() && device->arena_readers) {
+    if (packed && ring_ahead && !device->arenas.empty() && device->arena_readers) {
         // the reads ahead: this layer's place in the plan (a new graph: the plan of its layers from this one on), the
         // wait for the thread to be done with it, then its slots taken over
         auto & A = r.ahead;
@@ -13384,7 +13760,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             }
         }
     }
-    if (!device->arenas.empty() && device->arena_readers) {
+    if (packed && !device->arenas.empty() && device->arena_readers) {
         struct load { int slot; int32_t e; moe_cache_job job; };
         std::vector<load> loads;
         std::vector<std::pair<int32_t, moe_cache_job>> full;   // absent experts the zone had no free slot for
@@ -13609,10 +13985,29 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             r.waited = p.wait;
         }
         char * dst = r.base + (size_t) p.off;
+        GGML_ASSERT(p.run >= 1);
+        if (!packed) {
+            // an unpacked layer: each part of the run's experts, one after the other in its tensor, into the entries
+            // (rows of `stride` bytes); the gaps between the parts keep the finite bytes of earlier copies (the zones are
+            // zeroed once), as the margin of a packed entry does
+            for (int k = 0; k < 3; k++) {
+                const char * from = host_part(nullptr, p.e, k);
+#if defined(GGML_USE_HIP)
+                if (!ggml_cuda_host_copy_bounce(dst + role_off[k], stride, from, role_bytes[k], role_bytes[k], (size_t) p.run, r.copy))
+#endif
+                {
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst + role_off[k], stride, from, role_bytes[k], role_bytes[k], (size_t) p.run,
+                            cudaMemcpyHostToDevice, r.copy));
+                }
+            }
+            r.from_mapping += !device->arenas.empty();
+            r.copies += p.run;
+            r.calls += 3;
+            return;
+        }
         const size_t bytes = p.e == n_expert - 1 ? span : stride;
         const char * from = src_row[p.e] ? src_row[p.e] : lo + (size_t) p.e*stride;
         r.from_mapping += !src_row[p.e] && !device->arenas.empty();
-        GGML_ASSERT(p.run >= 1);
         const size_t run_bytes = (size_t) (p.run - 1)*stride + bytes;
 #if defined(GGML_USE_HIP)
         // the mapping is pageable: the runtime stages such a copy on the SDMA ring, whose one
@@ -13975,7 +14370,10 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 }
                 n_copy++;
                 dg_cand += rows_e <= 256;
-                if (rows_e <= 256 && (src_row[e] || pinned(lo + (size_t) e*stride, e == n_expert - 1 ? span : stride))) {
+                const bool host_ok = packed ? (src_row[e] || pinned(lo + (size_t) e*stride, e == n_expert - 1 ? span : stride)) :
+                    pinned(host_part(nullptr, e, 0), role_bytes[0]) && pinned(host_part(nullptr, e, 1), role_bytes[1]) &&
+                    pinned(host_part(nullptr, e, 2), role_bytes[2]);
+                if (rows_e <= 256 && host_ok) {
                     cand.push_back({rows_e, (int32_t) e});
                 }
             }
@@ -14048,7 +14446,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             for (int64_t e = 0; e < n_expert; e++) {
                 if (on_cpu[e]) {
                     r.cpu_list.push_back({b[e], b[e + 1] - b[e], off});
-                    base.push_back(src_row[e] ? src_row[e] : lo + (size_t) e*stride);
+                    for (int k = 0; k < 3; k++) {   // its three parts
+                        base.push_back(host_part(src_row[e], e, k));
+                    }
                     off += b[e + 1] - b[e];
                 }
             }
@@ -14087,7 +14487,6 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             const cudaEvent_t q8_ev = r.q8_ev;
             const std::vector<int32_t> passes = pass_starts;
             const ggml_tensor * wg = w[0], * wu = w[1], * wd = w[2];
-            const size_t ro[3] = { role_off[0], role_off[1], role_off[2] };
             const int n_threads = moe_hosted_state_for(session, *device)->n_threads;
             moe_ring_state * rp = &r;
             const int64_t nu = n_used, ne = n_embd;
@@ -14096,7 +14495,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             r.cpu_experts += k_best;
             r.cpu_out_rows = off;
             __atomic_store_n((int32_t *) r.h_flag, 0, __ATOMIC_RELEASE);   // the worker idle (settled), the stream synchronized
-            r.cpu.run([rp, base, ex_of, rslot, rdst, q8_ev, passes, wg, wu, wd, ro, n_threads, ne]() {
+            r.cpu.run([rp, base, ex_of, rslot, rdst, q8_ev, passes, wg, wu, wd, n_threads, ne]() {
                 const int64_t t0 = ggml_time_us();
                 CUDA_CHECK(cudaEventSynchronize(q8_ev));   // the activations gathered
                 rp->cpu_t0 = ggml_time_us();
@@ -14140,9 +14539,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         a8.resize(o + q8_row);
                         memcpy(a8.data() + o, (const uint8_t *) rp->h_q8 + (size_t) rslot[i] * q8_row, q8_row);
                         ex.push_back(ex_of[k]);
-                        src.push_back(base[k] + ro[0]);
-                        src.push_back(base[k] + ro[1]);
-                        src.push_back(base[k] + ro[2]);
+                        src.push_back(base[3*k + 0]);
+                        src.push_back(base[3*k + 1]);
+                        src.push_back(base[3*k + 2]);
                         at.push_back(passes.empty() ? rdst[i] : rr - passes[pass]);
                     }
                 }

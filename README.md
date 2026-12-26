@@ -87,7 +87,12 @@ everything else in this README describes the original. This fork adds:
   - quantized strided views;
   - a server that did not end after SIGTERM;
   - a broken eviction list in the MoE expert cache with an MTP layer: the server hung or aborted in the middle of an
-    answer (NemoChonk ISTA IQ3_S with its MXFP4 MTP layer: every benchmark run within 25 s, now 110 tasks without one).
+    answer (NemoChonk ISTA IQ3_S with its MXFP4 MTP layer: every benchmark run within 25 s, now 110 tasks without one);
+  - upstream's prefill ring for unpacked models (23 Dec.), off here unless `GGML_CUDA_MOE_RING_UNPACKED=1`: Qwen3.8
+    UD-IQ3_XXS answered every prompt of 1,000 tokens or more with "3333...", NemoChonk (experts without a gate) read
+    prompts at 820 instead of 1,140 t/s, and Qwen4 is 3 % faster without it;
+  - a DFlash draft (Muse) after upstream's skipping of prompt batches (24 Dec.): error 500 when a chat that has a cached
+    beginning goes on with a long message.
 
 Measured on an RX 6800 16 GB, ROCm 10.2, PCIe 4.0, 62 GB RAM, with the MTP draft (2 tokens), Dec 2026:
 
@@ -105,6 +110,16 @@ Muse Glimmer is dense, all of it on the GPU with its draft and 131k of context: 
 
 NemoChonk was run with `-c 131072 -b 4096 -ub 4096 -fa on -ctk q8_0 -ctv q8_0 --jinja -t 7` and the RDNA2 environment
 below, its long prompt ~9,700 tokens; its expert cache holds ~4,900 of the experts in 12 GB (~84 % hits).
+
+Against the original of 24 Dec 2026 (1aa31f519), the same files and settings, prompts of ~10,000 tokens, one run each:
+
+| model | prefill, original -> fork | generation (code / German), original -> fork |
+|---|---|---|
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS (Unsloth) | 350 -> 400 t/s | 44 / 35 -> 52 / 41 t/s |
+| Muse-Glimmer-1.5-30B GSQ-RCO IQ3_S (ISTA-DASLab) | 251 -> 397 t/s | 34 / 30 -> 48 / 38 t/s |
+| Qwen4-35B-A3B Q8_0 (Unsloth) | 1,910 -> 1,920 - 2,140 t/s | 86 / 86 -> 89 - 96 / 87 - 97 t/s |
+
+NemoChonk runs in the fork only.
 
 The installer below installs the original. For this fork, follow the RDNA2 setup below.
 
@@ -229,7 +244,9 @@ experts, or the arena, take the available memory less this margin. Raise it (819
 while the server runs, or when the server slows down after a long session: what Avalon registered is not given back,
 and a machine short of free RAM pays for it in reclaim. `GGML_CUDA_MOE_ARENA_MB=N` fixes the arena's size instead.
 
-`GGML_CUDA_MOE_ARENA_MB=0` restores the old behavior (Linux; on Windows it is still the default).
+`GGML_CUDA_MOE_ARENA_MB=0` restores the old behavior. On Windows the experts always go through the arena, even when they
+all fit (the driver refuses to register the model's file mapping), and it takes at most half the RAM less 4 GiB (~28 GiB
+at 64 GB, ~12 GiB at 32 GB; ~6 GiB at 16 GB).
 
 Measured here with less RAM simulated: the server in a memory cgroup of 14 or 28 GB, and the driver's registration
 limit lowered to the one of a 16 or 32 GB machine (MTP, 32k context, short prompt, 5 answers of 512 tokens per server):

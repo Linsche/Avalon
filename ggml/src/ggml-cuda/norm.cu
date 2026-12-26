@@ -759,7 +759,64 @@ struct rms_norm_inject_post {
     // the streams as FP16 in the first half of their tensor's memory: x (the residual read) and dst (the combined streams
     // written); their readers are this kernel and the hc gate + mix one (ggml-cuda.cu, g_hc_res16)
     bool x16 = false, dst16 = false;
+    // GGML_CUDA_HC_NT (default 1 on HIP, 0 elsewhere; prompt batches of 1024 tokens or more): the streams (x, bo) read and the combined streams written
+    // non-temporal (Paiton r2.4: the hc combine without filling the cache); the weights stay cached. The same bits
+    bool nt = false;
 };
+
+#if defined(GGML_USE_HIP)
+// through clang's vector types: on HIP's float4 / half2 (structs over unions) the optimizer dropped the non-temporal mark
+typedef float hc_f4v __attribute__((ext_vector_type(4)));
+typedef uint32_t hc_u2v __attribute__((ext_vector_type(2)));
+#define HC_NT_LD4(p)     ([&] { const hc_f4v v_ = __builtin_nontemporal_load((const hc_f4v *) (p)); return make_float4(v_.x, v_.y, v_.z, v_.w); }())
+#define HC_NT_LD2U(p)    ([&] { const hc_u2v v_ = __builtin_nontemporal_load((const hc_u2v *) (p)); return make_uint2(v_.x, v_.y); }())
+#define HC_NT_ST2U(p, u) do { const hc_u2v v_ = {(u).x, (u).y}; __builtin_nontemporal_store(v_, (hc_u2v *) (p)); } while (0)
+#define HC_NT_ST4(p, v)  do { const hc_f4v w_ = {(v).x, (v).y, (v).z, (v).w}; __builtin_nontemporal_store(w_, (hc_f4v *) (p)); } while (0)
+#define HC_U2H2(u)       __builtin_bit_cast(half2, (u))
+#define HC_H22U(h)       __builtin_bit_cast(uint32_t, (h))
+#else
+// nvcc has no __builtin_nontemporal_*: the streaming cache hints (evict-first) instead
+#define HC_NT_LD4(p)     __ldcs((const float4 *) (p))
+#define HC_NT_LD2U(p)    __ldcs((const uint2 *) (p))
+#define HC_NT_ST2U(p, u) __stcs((uint2 *) (p), (u))
+#define HC_NT_ST4(p, v)  __stcs((float4 *) (p), (v))
+// CUDA's half2 is not trivially copyable (no __builtin_bit_cast)
+#define HC_U2H2(u)       (*reinterpret_cast<const half2 *>(&(u)))
+#define HC_H22U(h)       (*reinterpret_cast<const uint32_t *>(&(h)))
+#endif
+static __device__ __forceinline__ float4 hc_ld4(const float4 * p, const bool nt) {
+    if (nt) {
+        return HC_NT_LD4(p);
+    }
+    return *p;
+}
+// two consecutive half2 (8 bytes, aligned)
+static __device__ __forceinline__ void hc_ld2h2(const half2 * p, half2 & a, half2 & b, const bool nt) {
+    if (nt) {
+        const uint2 v = HC_NT_LD2U(p);
+        a = HC_U2H2(v.x);
+        b = HC_U2H2(v.y);
+    } else {
+        a = p[0];
+        b = p[1];
+    }
+}
+static __device__ __forceinline__ void hc_st2h2(half2 * p, const half2 a, const half2 b, const bool nt) {
+    if (nt) {
+        const uint2 u = make_uint2(HC_H22U(a), HC_H22U(b));
+        HC_NT_ST2U(p, u);
+    } else {
+        p[0] = a;
+        p[1] = b;
+    }
+}
+static __device__ __forceinline__ void hc_st4(float4 * p, const float4 v, const bool nt) {
+    if (nt) {
+        HC_NT_ST4(p, v);
+    } else {
+        *p = v;
+    }
+}
 
 // wt: the inject's weights, RMS_NORM_INJECT_W_Q8_0 (wq_s1 in blocks), _BF16 (Qwen4-35B-A3B's hc_ffn_inject in the
 // Avalon GGUFs) or _F32 (Unsloth's GGUFs), wq_s1 in values for both
@@ -880,7 +937,9 @@ static __global__ void __launch_bounds__(block_size) rms_norm_mul_inject_f32(
 // barriers a token instead of ~12, as Basalt's hc_read_kernel (MIT, Jesus Gulfo) holds its 4 streams. Each value is
 // reduced by the same shuffles in the same order as block_reduce, each thread accumulates its inject products in the
 // order of the streams: the same bits
-template <int n_out, bool post, int wt = RMS_NORM_INJECT_W_Q8_0>
+// ntm: the non-temporal accesses (GGML_CUDA_HC_NT) as a template parameter: a runtime test let LLVM merge the two
+// branches' loads and drop the mark
+template <int n_out, bool post, int wt = RMS_NORM_INJECT_W_Q8_0, bool ntm = false>
 static __global__ void __launch_bounds__(512) rms_norm_mul_inject_b4_f32(
         const float * x, const float * w, float * dst, const ggml_cuda_img img, const void * wqv, const int64_t wq_s1,
         float * inj, const int ncols, const int64_t sx1, const int64_t sx2, const float eps,
@@ -898,7 +957,7 @@ static __global__ void __launch_bounds__(512) rms_norm_mul_inject_b4_f32(
     float4 bo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if constexpr (post) {
         if (active) {
-            bo = ((const float4 *) (pp.bo + t*pp.sbo1))[tid];
+            bo = hc_ld4((const float4 *) (pp.bo + t*pp.sbo1) + tid, ntm);
         }
     }
 #pragma unroll
@@ -908,10 +967,11 @@ static __global__ void __launch_bounds__(512) rms_norm_mul_inject_b4_f32(
         if (active) {
             if (pp.x16) {
                 const half2 * xh = (const half2 *) ((const half *) x + t*sx2 + c*sx1);
-                const half2 a = xh[2*tid], b = xh[2*tid + 1];
+                half2 a, b;
+                hc_ld2h2(xh + 2*tid, a, b, ntm);
                 xs[c] = make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
             } else {
-                xs[c] = ((const float4 *) (x + t*sx2 + c*sx1))[tid];
+                xs[c] = hc_ld4((const float4 *) (x + t*sx2 + c*sx1) + tid, ntm);
             }
         }
     }
@@ -930,11 +990,10 @@ static __global__ void __launch_bounds__(512) rms_norm_mul_inject_b4_f32(
                     const half2 a = make_half2(ggml_cuda_cast<half>(fminf(fmaxf(xs[c].x, -65504.0f), 65504.0f)), ggml_cuda_cast<half>(fminf(fmaxf(xs[c].y, -65504.0f), 65504.0f)));
                     const half2 b = make_half2(ggml_cuda_cast<half>(fminf(fmaxf(xs[c].z, -65504.0f), 65504.0f)), ggml_cuda_cast<half>(fminf(fmaxf(xs[c].w, -65504.0f), 65504.0f)));
                     half2 * dh = (half2 *) ((half *) pp.dst + (t*NR + c)*ncols);
-                    dh[2*tid]     = a;
-                    dh[2*tid + 1] = b;
+                    hc_st2h2(dh + 2*tid, a, b, ntm);
                     xs[c] = make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
                 } else {
-                    ((float4 *) (pp.dst + (t*NR + c)*ncols))[tid] = xs[c];
+                    hc_st4((float4 *) (pp.dst + (t*NR + c)*ncols) + tid, xs[c], ntm);
                 }
             }
             sq[c] = xs[c].x*xs[c].x + xs[c].y*xs[c].y + xs[c].z*xs[c].z + xs[c].w*xs[c].w;
@@ -1276,11 +1335,20 @@ void ggml_cuda_op_rms_norm_mul_inject(ggml_backend_cuda_context & ctx, const ggm
             (const float *) x->data, (const float *) w->data, (float *) mul->data, img, wq->data, wq_s1, \
             (float *) mm->data, (int) x->ne[0], (int) x->ne[1], (int64_t) (x->nb[1] / sizeof(float)), \
             (int64_t) (x->nb[2] / sizeof(float)), eps, n_tok, pp)
-#define RMS_NORM_INJECT_B4(N_OUT, POST, WT) \
-        rms_norm_mul_inject_b4_f32<N_OUT, POST, WT><<<grid, 512, 0, ctx.stream()>>>( \
+#if defined(GGML_USE_HIP)
+    // by default on HIP (23 Dec.: the kernel -2.8 %, ~3 ms a 19k prompt on the 7900 XT); NVIDIA not measured
+    static const bool nt_env = !getenv("GGML_CUDA_HC_NT") || atoi(getenv("GGML_CUDA_HC_NT")) != 0;
+#else
+    static const bool nt_env = getenv("GGML_CUDA_HC_NT") && atoi(getenv("GGML_CUDA_HC_NT")) != 0;
+#endif
+    pp.nt = nt_env && n_tok >= 1024;
+#define RMS_NORM_INJECT_B4_NT(N_OUT, POST, WT, NT) \
+        rms_norm_mul_inject_b4_f32<N_OUT, POST, WT, NT><<<grid, 512, 0, ctx.stream()>>>( \
             (const float *) x->data, (const float *) w->data, (float *) mul->data, img, wq->data, wq_s1, \
             (float *) mm->data, (int) x->ne[0], (int64_t) (x->nb[1] / sizeof(float)), \
             (int64_t) (x->nb[2] / sizeof(float)), eps, pp)
+#define RMS_NORM_INJECT_B4(N_OUT, POST, WT) \
+        do { if (POST && pp.nt) { RMS_NORM_INJECT_B4_NT(N_OUT, POST, WT, POST); } else { RMS_NORM_INJECT_B4_NT(N_OUT, POST, WT, false); } } while (0)
 #define RMS_NORM_INJECT(N_OUT, POST, WT) \
         do { if (use_b4) { RMS_NORM_INJECT_B4(N_OUT, POST, WT); } else if (use_mt) { if (mt == 4) { RMS_NORM_INJECT_MT(N_OUT, POST, WT, 4); } else { RMS_NORM_INJECT_MT(N_OUT, POST, WT, 2); } } \
              else if (small) { RMS_NORM_INJECT_BS(512, N_OUT, POST, WT); } else { RMS_NORM_INJECT_BS(1024, N_OUT, POST, WT); } } while (0)
@@ -1300,6 +1368,7 @@ void ggml_cuda_op_rms_norm_mul_inject(ggml_backend_cuda_context & ctx, const ggm
 #undef RMS_NORM_INJECT
 #undef RMS_NORM_INJECT_MT
 #undef RMS_NORM_INJECT_B4
+#undef RMS_NORM_INJECT_B4_NT
 #undef RMS_NORM_INJECT_BS
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1486,7 +1555,7 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_h16(cons
 }
 
 #if !defined(GGML_USE_HIP)
-// GGML_CUDA_NORM_GATE_W4=1 (NVIDIA, off by default): the prompt's gated norm of 128 columns with its image, a warp 4
+// GGML_CUDA_NORM_GATE_W4 (NVIDIA, on by default; 0: off): the prompt's gated norm of 128 columns with its image, a warp 4
 // rows (4 values a lane, float4 loads) instead of a block of 128 threads a row and its shared-memory reduction; every
 // load of a warp's rows issued before its first write (dst may alias x or gate exactly, as above). The image by store4
 // (the same quantization as store1, 8 lanes a block of 32)
@@ -1498,7 +1567,13 @@ static __global__ void __launch_bounds__(256) rms_norm_mul_sigmoid_gate_w4(const
 #pragma unroll
     for (int k = 0; k < RW; k++) {
         const int r = min(r0 + k, nr - 1), row = r % a.nrows, channel = r / a.nrows;
-        xv[k] = reinterpret_cast<const float4 *>(a.x + channel*a.sx2 + row*a.sx1)[lane];
+        if (a.x16) {
+            const uint2 u = reinterpret_cast<const uint2 *>(reinterpret_cast<const half *>(a.x) + (int64_t) r*128)[lane];
+            const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&u.x)), hi = __half22float2(*reinterpret_cast<const half2 *>(&u.y));
+            xv[k] = make_float4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            xv[k] = reinterpret_cast<const float4 *>(a.x + channel*a.sx2 + row*a.sx1)[lane];
+        }
         gv[k] = reinterpret_cast<const float4 *>(a.gate + channel*a.sg2 + row*a.sg1)[lane];
     }
 #pragma unroll
@@ -1543,8 +1618,20 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate_h16(ggml_backend_cuda_context & ctx,
     rms_norm_mul_sigmoid_gate_h16<<<(unsigned) ((nr + 31) / 32), 256, 0, ctx.stream()>>>(a);
 }
 
+bool ggml_cuda_norm_gate_w4_applies(const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * gate, const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP)
+    static const bool on = !getenv("GGML_CUDA_NORM_GATE_W4") || atoi(getenv("GGML_CUDA_NORM_GATE_W4")) != 0;
+    return on && x->ne[0] == 128 && x->ne[3] == 1 && x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0 && gate->nb[1] % 16 == 0 && gate->nb[2] % 16 == 0 &&
+        (uintptr_t) x->data % 16 == 0 && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) w->data % 16 == 0 && (uintptr_t) dst->data % 16 == 0 &&
+        w->ne[0] == 128 && ggml_nelements(w) == 128;
+#else
+    GGML_UNUSED_VARS(x, w, gate, dst);
+    return false;
+#endif // !defined(GGML_USE_HIP)
+}
+
 void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms_norm,
-        const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst, void * dst_q8_1, ggml_cuda_img img, bool dst_unused) {
+        const ggml_tensor * w, const ggml_tensor * gate, ggml_tensor * dst, void * dst_q8_1, ggml_cuda_img img, bool dst_unused, bool x16) {
     const ggml_tensor * x = rms_norm->src[0];
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
@@ -1559,21 +1646,21 @@ void ggml_cuda_op_rms_norm_mul_sigmoid_gate(ggml_backend_cuda_context & ctx, con
     a.dst_q8_1 = (block_q8_1 *) dst_q8_1;
     a.nrows = (int) x->ne[1]; a.nchannels = (int) x->ne[2]; a.nsamples = (int) x->ne[3];
     a.dst_unused = img.p && dst_unused;
+    a.x16 = x16;
     if (img.p) {
         ggml_cuda_mk_direct(ctx.mk, ctx.stream());   // the image's variant is not recorded: the pending tasks first
 #if !defined(GGML_USE_HIP)
-        static const bool w4 = getenv("GGML_CUDA_NORM_GATE_W4") && atoi(getenv("GGML_CUDA_NORM_GATE_W4")) != 0;
-        if (w4 && ncols == 128 && x->ne[3] == 1 && !a.dst_q8_1 && sx1 % 4 == 0 && sx2 % 4 == 0 && sg1 % 4 == 0 && sg2 % 4 == 0 &&
-                (uintptr_t) x->data % 16 == 0 && (uintptr_t) gate->data % 16 == 0 && (uintptr_t) w->data % 16 == 0 &&
-                (uintptr_t) dst->data % 16 == 0 && w->ne[0] == 128 && ggml_nelements(w) == 128) {
+        if (!a.dst_q8_1 && ggml_cuda_norm_gate_w4_applies(x, w, gate, dst)) {
             const int64_t nr = x->ne[1] * x->ne[2];
             rms_norm_mul_sigmoid_gate_w4<<<(unsigned) ((nr + 31) / 32), 256, 0, ctx.stream()>>>(a, img);
             return;
         }
 #endif // !defined(GGML_USE_HIP)
+        GGML_ASSERT(!x16 && "an FP16 input: the gated norm of 4 rows a warp only");
         rms_norm_mul_sigmoid_gate_f32<block_size, true><<<blocks_num, block_size, 32 * sizeof(float), ctx.stream()>>>(a, img);
         return;
     }
+    GGML_ASSERT(!x16 && "an FP16 input: with an image only");
     if (ctx.mk && ggml_cuda_mk_add_norm_gate(ctx.mk, a)) {   // the multi-task kernel takes it (mk.cuh)
         return;
     }

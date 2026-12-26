@@ -212,6 +212,9 @@ struct common_speculative_impl {
     // (common_speculative_process_early)
     virtual bool process_early() const { return false; }
 
+    // the draft reads the target's last W positions only (common_speculative_window); 0: all of them
+    virtual int32_t window() const { return 0; }
+
     // draft() reads the prompt's tokens (common_speculative_draft_params::prompt): the n-gram drafters only
     virtual bool reads_prompt() const { return false; }
 
@@ -1755,6 +1758,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         {
             static const bool tail_on = !(getenv("LLAMA_DFLASH_TAIL") && atoi(getenv("LLAMA_DFLASH_TAIL")) == 0);
             const int32_t window = llama_model_swa_window_all(model_dft);
+            n_window = window;
             if (tail_on && window > 0) {
                 llama_set_embeddings_layer_inp_tail(ctx_tgt, (uint32_t) window);
                 LOG_INF("%s: - the target's features of the last %d positions only (the draft's sliding window)\n",
@@ -1817,6 +1821,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool dev_only_set = false;   // llama_set_embeddings_layer_inp_dev_only decided (process)
+
+    int32_t n_window = 0;
+
+    int32_t window() const override { return nat.d ? 0 : n_window; }
 
     bool process_early() const override {
         // the ggml drafter only (the GPU drafter's own path reads the target's rows on the host)
@@ -1892,6 +1900,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (i_batch_beg[seq_id] > i_batch_end[seq_id]) {
                 continue;
             }
+            // nor are the rows of a batch of one ubatch read past the draft's sliding window: a draft starts after its last one
+            // (one pass of 1.5 ms for each 1 024 rows on a RTX 3090). Not when positions repeat in the tail (an image).
+            // LLAMA_SPEC_BATCH_TAIL=0: every row
+            {
+                static const bool tail_on = !(getenv("LLAMA_SPEC_BATCH_TAIL") && atoi(getenv("LLAMA_SPEC_BATCH_TAIL")) == 0);
+                const int32_t end = i_batch_end[seq_id], beg = end + 1 - n_window;
+                if (tail_on && n_window > 0 && beg > i_batch_beg[seq_id] &&
+                        batch_in.tokens[end].pos[0] - batch_in.tokens[beg].pos[0] >= n_window - 1) {
+                    i_batch_beg[seq_id] = beg;
+                }
+            }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
@@ -1899,6 +1918,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
+            }
+
+            // rows left out before these (a prompt's batch the draft skipped, common_speculative_window) behind cells kept from
+            // an earlier turn: the decode takes consecutive positions only (error 500 on a chat's next long message). A whole
+            // window follows such a gap, the old cells are outside it: dropped. M-RoPE may jump
+            if (n_window > 0) {
+                const auto rope = llama_model_rope_type(llama_get_model(ctx_dft));
+                auto * mem = llama_get_memory(ctx_dft);
+                const llama_pos last = llama_memory_seq_pos_max(mem, seq_id);
+                if (last >= 0 && batch_in.tokens[i_batch_beg[seq_id]].pos[0] > last + 1 &&
+                        rope != LLAMA_ROPE_TYPE_MROPE && rope != LLAMA_ROPE_TYPE_IMROPE) {
+                    llama_memory_seq_rm(mem, seq_id, -1, -1);
+                }
             }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
@@ -1917,7 +1949,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
-                for (uint32_t k = 0; !dev && k < target_layer_ids_n; ++k) {
+                // DIAGNOSTIC LLAMA_DFLASH_NO_TAPS=1: nothing extracted, the features are zeros (the drafts worthless)
+                if (!dev && df2_no_taps()) {
+                    std::fill(features_buf.begin(), features_buf.end(), 0.0f);
+                }
+                for (uint32_t k = 0; !dev && !df2_no_taps() && k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
                     if (!layer) {
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
@@ -4387,6 +4423,20 @@ bool common_speculative_process_early(common_speculative * spec) {
         }
     }
     return true;
+}
+
+int32_t common_speculative_window(const common_speculative * spec) {
+    int32_t w = 0;
+    if (spec) {
+        for (const auto & impl : spec->impls) {
+            const int32_t cur = impl->window();
+            if (cur <= 0) {
+                return 0;
+            }
+            w = std::max(w, cur);
+        }
+    }
+    return w;
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
