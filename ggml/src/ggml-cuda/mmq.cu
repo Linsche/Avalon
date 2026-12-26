@@ -50,6 +50,7 @@ static __global__ void k_mmq_tile_prefix_groups(const int32_t * __restrict__ bou
 #include <string>
 #include <cstring>
 #include "dense-kx.cuh"
+#include "hc-tiles.cuh"
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -83,6 +84,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_Q4_K:
             mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q4_G:
+            mul_mat_q_case<GGML_TYPE_Q4_G, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q5_K:
             mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
@@ -362,6 +366,35 @@ size_t ggml_cuda_mmq_scratch_size(const ggml_tensor * dst, int cc, int64_t key[G
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// GGML_CUDA_MMQ_KSPLIT (NVIDIA, 0: off; 1, the default: as many slices as fill the card; n > 1: at most n): a 2D Q8_0
+// product with a long K and few rows (the hyper-connections' down: 8192 x 256) has very few tiles, 2 blocks up to 128
+// tokens for the 82 SMs of an RTX 3090. K cut in slices, given to the same kernel as channels, one block per tile and
+// slice, then the slices' sums added in their order: the same sums from run to run, in another order than the uncut one
+static int64_t mmq_ksplit(const int64_t K, const int64_t ntiles, const int nsm) {
+    static const int env = getenv("GGML_CUDA_MMQ_KSPLIT") ? atoi(getenv("GGML_CUDA_MMQ_KSPLIT")) : 1;
+    const int mode = env;
+    if (mode <= 0 || K < 8192) {
+        return 1;
+    }
+    // mul_mat_q reads 256 values of K an iteration: a slice is a multiple of that (8192: 32 at most, 10240: 40)
+    const int64_t n = K % 256 == 0 ? K/256 : 1;
+    for (int64_t c = std::min(n, nsm/ntiles); c > 1; --c) {
+        if (n % c == 0 && (mode == 1 || c <= mode)) {
+            return c;
+        }
+    }
+    return 1;
+}
+static __global__ void k_mmq_ksplit_sum(const float * __restrict__ part, float * __restrict__ dst, const int64_t n, const int c) {
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        float s = part[i];
+        for (int k = 1; k < c; ++k) {
+            s += part[k*n + i];
+        }
+        dst[i] = s;
+    }
+}
+
 static int64_t mmq_kx_min() {
     static const int64_t v = getenv("GGML_CUDA_DENSE_KX") ? atoll(getenv("GGML_CUDA_DENSE_KX")) : 4000;
     return v;
@@ -545,7 +578,8 @@ void ggml_cuda_mul_mat_q(
     // place of the quantized activation, which a next product of the group would then quantize again. Not when the
     // quantized activation is already there: it costs nothing more, and its producer may have written nothing else
     // (the normalized streams of the hyper-connections, ggml_cuda_hc_xn_lazy_ok)
-    if (!ids && !scratch_reuse && ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
+    const int hct = ids ? 0 : ggml_cuda_hc_tiles_kind(src0);   // GGML_CUDA_HC_TILES: a matrix in tiles (0 out of NVIDIA)
+    if (!ids && !scratch_reuse && !hct && ggml_cuda_dense_f16_applies(cc, src0, src1, dst)) {
         const size_t w16_min = ggml_cuda_dense_f16_min_bytes(src0);
         const bool   in_scratch = scratch && ggml_nbytes(scratch_t) >= w16_min && (uintptr_t) scratch % 16 == 0;
         ggml_cuda_pool_alloc<char> w16_pool(ctx.pool());
@@ -586,7 +620,12 @@ void ggml_cuda_mul_mat_q(
                 ggml_cuda_dense_kx_quantize(src1_d, src1->nb[1] / ts_src1, src1_q8_1, ne00, ne11, stream);
             }
             ctx.kx_planes = scratch ? scratch_t : nullptr;
-            ggml_cuda_dense_kx(ctx, src0_d, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream);
+            if (hct == 2) {   // an up matrix, whose mix was not fused (ggml_cuda_hc_upmix): its rows back
+                const ggml_cuda_hc_tiles_plain w0(ctx, src0);
+                ggml_cuda_dense_kx(ctx, (const char *) w0.w->data, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream);
+                return;
+            }
+            ggml_cuda_dense_kx(ctx, src0_d, s01, src1_q8_1, dst_d, ne00, ne01, ne11, s1, stream, hct == 1);
             return;
         }
         const bool q_reuse = scratch_reuse && !planes_there;   // the q8_1 blocks are there
@@ -650,6 +689,34 @@ void ggml_cuda_mul_mat_q(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ne1, J_best};
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const int64_t kc = src0->type == GGML_TYPE_Q8_0 && hct != 2 && ne02*ne03*ne12*ne13 == 1 && ne00 == ne10_padded && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+                cc >= GGML_CUDA_CC_AMPERE && s1 == ne01 ?
+            mmq_ksplit(ne00, ((ne01 + 127)/128) * ((ne11 + J_best - 1)/J_best), ggml_cuda_info().devices[ggml_cuda_get_device()].nsm) : 1;
+        if (kc > 1) {
+            const int64_t n = ne01*ne11, k = ne00/kc;
+            ggml_cuda_pool_alloc<float> part(ctx.pool(), n*kc);
+            mmq_args a = args;
+            a.dst = part.get();
+            a.ncols_x = k;
+            a.nchannels_x = a.nchannels_y = kc;
+            a.stride_channel_x   = k/ggml_blck_size(src0->type);
+            a.stride_channel_y   = ne11*k*sizeof(block_q8_1)/(QK8_1*sizeof(int));
+            a.stride_channel_dst = n;
+            if (hct) {
+                ggml_cuda_mul_mat_q_hct(ctx, a, stream, hct);
+            } else {
+                ggml_cuda_mul_mat_q_switch_type(ctx, a, stream, prec_src1);
+            }
+            k_mmq_ksplit_sum<<<(unsigned) std::min<int64_t>((n + 255)/256, 4096), 256, 0, stream>>>(part.get(), dst_d, n, (int) kc);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (hct) {
+            ggml_cuda_mul_mat_q_hct(ctx, args, stream, hct);
+            return;
+        }
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -837,6 +904,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q4_G:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
 // -------------------------------------------------
@@ -908,7 +976,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {
             return true;
         }
-        if (ne11 <= 256 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+        if (ne11 <= 256 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q4_G || type == GGML_TYPE_Q5_K)) {
             return true;
         }
         return false;

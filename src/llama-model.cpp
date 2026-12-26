@@ -2192,6 +2192,19 @@ llama_split_mode llama_model::split_mode() const {
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        // what the backend takes on the device beside these weights' buffer (CUDA: GGML_CUDA_HC_TILES)
+        if (!bufs.empty()) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(bufs[0].get());
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            using extra_fn = size_t (*)(ggml_backend_dev_t, const ggml_tensor *);
+            auto extra = reg ? (extra_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_weight_extra_bytes") : nullptr;
+            if (extra != nullptr && !ggml_backend_buft_is_host(buft)) {
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                    ret[buft] += extra(dev, t);
+                }
+            }
+        }
         if (hparams.no_alloc) {
             GGML_ASSERT(bufs.size() == 1);
             ggml_backend_buffer_t buf = bufs[0].get();
@@ -2799,7 +2812,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             filter_mtp,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            params.type_k_swa,
+                            params.type_v_swa);
                 } else {
                     res = new llama_kv_cache_dsv4(
                             *this,
@@ -2839,7 +2854,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr,
                             nullptr,
                             nullptr,
-                            nullptr);
+                            nullptr,
+                            params.type_k_swa,
+                            params.type_v_swa);
                     break;
                 }
             }
@@ -2944,7 +2961,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr));
+                            /* filter_recr       */ std::move(filter_recr),
+                            /* attn_type_k_swa   */ params.type_k_swa,
+                            /* attn_type_v_swa   */ params.type_v_swa);
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
@@ -3048,7 +3067,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     mem_other,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.type_k_swa,
+                                    params.type_v_swa);
                         } else {
                             res = new llama_kv_cache_iswa(
                                     *this,
@@ -3065,7 +3086,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.type_k_swa,
+                                    params.type_v_swa);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());

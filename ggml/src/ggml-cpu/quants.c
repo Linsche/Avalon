@@ -86,6 +86,12 @@ void quantize_row_q4_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
     quantize_row_q4_K_ref(x, y, k);
 }
 
+void quantize_row_q4_g(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_K == 0);
+    block_q4_g * GGML_RESTRICT y = vy;
+    quantize_row_q4_g_ref(x, y, k);
+}
+
 // ====================== 5-bit (de)-quantization
 
 void quantize_row_q5_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
@@ -690,6 +696,42 @@ void ggml_vec_dot_q3_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         for (int l = 0; l < 8; ++l) sums[l] += d * aux32[l];
     }
     for (int l = 0; l < 8; ++l) sumf += sums[l];
+    *s = sumf;
+}
+
+// q4_g (one scale and min per 256): x = d*q - m, sum = d8 * (d * sum(q*q8) - m * sum(q8)); scalar, every architecture
+void ggml_vec_dot_q4_g_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q4_g * GGML_RESTRICT x = vx;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+        int32_t sumi = 0;
+        for (int j = 0; j < QK_K/64; ++j) {
+            for (int l = 0; l < 32; ++l) {
+                sumi += (q4[l] & 0xF) * q8[l];
+                sumi += (q4[l] >>  4) * q8[l + 32];
+            }
+            q4 += 32;
+            q8 += 64;
+        }
+        int32_t sumq8 = 0;
+        for (int j = 0; j < QK_K/16; ++j) {
+            sumq8 += y[i].bsums[j];
+        }
+        sumf += y[i].d * (x[i].d * (float) sumi - x[i].m * (float) sumq8);
+    }
     *s = sumf;
 }
 
