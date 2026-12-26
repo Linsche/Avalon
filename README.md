@@ -44,6 +44,13 @@ everything else in this README describes the original. This fork adds:
     Q6_K 48 % faster, Q5_K 31 %, Q4_K 28 %, IQ3_S 12 %, IQ2_S 11 %, IQ3_XXS 9 %.
   - Q2_K and Q3_K too, which ISTA's mixed GGUFs use: the Q2_K products of a prompt take an eighth of the time, the Q3_K
     ones 24 % less. Muse Glimmer ISTA IQ3_S, a prompt of ~9,500 tokens: 262 -> 394 t/s.
+  - The activations of these products by scalar loads: the 32 threads of a wave multiply the same tokens, so one copy in
+    scalar registers serves them all, instead of a read of shared memory per thread, which took as long as the products
+    themselves. Q4_K unpacks 4 values in one operation. The time of a product of 512 tokens: Q8_0, Q5_K, Q4_K and Q2_K
+    20 - 24 % less, IQ3_S, IQ3_XXS and IQ2_S 13 - 22 %, Q3_K, Q6_K and IQ4_XS 10 - 15 %. The results are the same bits
+    (Q4_K and Q5_K: another rounding order). Prompts of ~9,500 tokens: Muse Glimmer 412 -> 507 t/s, ISTA's
+    405 -> 485 t/s, Qwen4-35B-A3B Q8_0 2,280 -> 2,620 t/s. The perplexity of Muse on three texts: 5.914 / 5.917,
+    3.756 / 3.757, 1.912 / 1.903.
   - These types and Q8_0 no longer go to rocBLAS in a large batch (Q6_K only where a matrix has more outputs than
     inputs). Qwen4-35B-A3B, prompts of ~4,600 tokens: Q8_0 1,870 -> 2,040 t/s, ISTA's Q4_K_S (its dense matrices are
     Q8_0) 1,900 -> 2,090 t/s. The perplexity stays within its error on every text measured.
@@ -101,8 +108,8 @@ Measured on an RX 6800 16 GB, ROCm 10.2, PCIe 4.0, 62 GB RAM, with the MTP draft
 | Qwen4-35B-A3B UD-Q5_K_XL (Unsloth) | 97 – 99 t/s | 1,490 – 1,630 / 70 – 74 t/s |
 | Qwen3.8-Flash-Next UD-IQ3_XXS (Unsloth) | 44 – 60 t/s | ~950 t/s / — |
 | NemoChonk-Nano-95B-A7B UD-IQ3_XXS (Unsloth), no MTP | 52 – 53 t/s | ~900 t/s / ~45 t/s |
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS (Unsloth), DFlash draft (up to 4 tokens) | 66 – 70 t/s | 400 t/s (357 before the RDNA2 loops) / 45 – 49 t/s |
-| Muse-Glimmer-1.5-30B GSQ-RCO IQ3_S (ISTA-DASLab), the same draft | 39 – 48 t/s | 394 t/s (262 before the Q2_K / Q3_K loops) / 40 t/s |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS (Unsloth), DFlash draft (up to 4 tokens) | 66 – 70 t/s | 505 t/s (357 before the RDNA2 loops) / 45 – 49 t/s |
+| Muse-Glimmer-1.5-30B GSQ-RCO IQ3_S (ISTA-DASLab), the same draft | 39 – 48 t/s | 485 t/s (262 before the Q2_K / Q3_K loops) / 40 t/s |
 | NemoChonk-Nano-95B-A7B GSQ-RCO IQ3_S (ISTA-DASLab), MXFP4 MTP draft | 53 t/s (median of 66 tasks) | — |
 
 Muse Glimmer is dense, all of it on the GPU with its draft and 131k of context: `-c 131072 -b 4096 -ub 512 -fa on
@@ -111,13 +118,14 @@ Muse Glimmer is dense, all of it on the GPU with its draft and 131k of context: 
 NemoChonk was run with `-c 131072 -b 4096 -ub 4096 -fa on -ctk q8_0 -ctv q8_0 --jinja -t 7` and the RDNA2 environment
 below, its long prompt ~9,700 tokens; its expert cache holds ~4,900 of the experts in 12 GB (~84 % hits).
 
-Against the original of 24 Dec 2026 (1aa31f519), the same files and settings, prompts of ~10,000 tokens, one run each:
+Against the original of 24 Dec 2026 (1aa31f519), the same files and settings, prompts of ~10,000 tokens, one run each (the
+fork's prefill of 26 Dec, prompts of ~9,500 tokens):
 
 | model | prefill, original -> fork | generation (code / German), original -> fork |
 |---|---|---|
-| Muse-Glimmer-1.5-30B UD-IQ3_XXS (Unsloth) | 350 -> 400 t/s | 44 / 35 -> 52 / 41 t/s |
-| Muse-Glimmer-1.5-30B GSQ-RCO IQ3_S (ISTA-DASLab) | 251 -> 397 t/s | 34 / 30 -> 48 / 38 t/s |
-| Qwen4-35B-A3B Q8_0 (Unsloth) | 1,910 -> 1,920 - 2,140 t/s | 86 / 86 -> 89 - 96 / 87 - 97 t/s |
+| Muse-Glimmer-1.5-30B UD-IQ3_XXS (Unsloth) | 350 -> 505 t/s | 44 / 35 -> 52 / 41 t/s |
+| Muse-Glimmer-1.5-30B GSQ-RCO IQ3_S (ISTA-DASLab) | 251 -> 485 t/s | 34 / 30 -> 48 / 38 t/s |
+| Qwen4-35B-A3B Q8_0 (Unsloth) | 1,910 -> 2,570 - 2,680 t/s | 86 / 86 -> 89 - 96 / 87 - 97 t/s |
 
 NemoChonk runs in the fork only.
 

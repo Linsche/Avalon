@@ -995,6 +995,11 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
+// RDNA2: the types whose loop (mmq-vec-dot.cuh) reads the activations from the global memory, no tile of them
+static constexpr __host__ __device__ bool ggml_cuda_mmq_rdna2_global_y(const ggml_type type) {
+    return type != GGML_TYPE_Q4_0 && type != GGML_TYPE_Q4_1 && type != GGML_TYPE_Q5_1 && type != GGML_TYPE_IQ1_S;
+}
+
 // hct (mmq-hct.cu only): x is a hyper-connection matrix in tiles (hc-tiles.cuh), 1 a down matrix, 2 an up; hct_rows its rows
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool summed = false, int hct = 0>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
@@ -1015,7 +1020,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + (summed ? 2*J : J);   // after the ids (and summed: the columns' weights)
-    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+#if defined(RDNA2)
+    constexpr bool global_y = ggml_cuda_mmq_rdna2_global_y(type);
+#else
+    constexpr bool global_y = false;
+#endif // defined(RDNA2)
+    int * tile_x = tile_y + (global_y ? 0 : GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size));
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
@@ -1080,7 +1090,16 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         __syncthreads();                                                                          \
     }
 
-    if (trims && trim && tile_y_max_j < J - 8) {
+    if constexpr (global_y) {
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+            __syncthreads();
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+            vec_dot(tile_x, by0,              sum, 0,             0x7fffffff);
+            vec_dot(tile_x, by0 + ncols_y*sz, sum, MMQ_TILE_NE_K, 0x7fffffff);
+            __syncthreads();
+        }
+    } else if (trims && trim && tile_y_max_j < J - 8) {
         const int j_max  = tile_y_max_j;
         const int l_stop = (tile_y_max_j / 8 + 1) * 8 * MMQ_TILE_Y_K;
         MMQ_TILE_K_LOOP(j_max, l < l_stop)
@@ -1681,7 +1700,10 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
-    const int nbytes_shared = mmq_get_nbytes_shared(config, cc, summed);
+    int nbytes_shared = mmq_get_nbytes_shared(config, cc, summed);
+    if (GGML_CUDA_CC_IS_RDNA2(cc) && ggml_cuda_mmq_rdna2_global_y(type)) {
+        nbytes_shared -= GGML_PAD(config.J*sizeof(block_q8_1_mmq), config.nthreads*sizeof(int));   // no tile of the activations
+    }
 
     const dim3 block_dims(warp_size, nwarps, 1);
 
