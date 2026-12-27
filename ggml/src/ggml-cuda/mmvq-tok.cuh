@@ -16,7 +16,8 @@
 
 static constexpr __host__ __device__ bool mmvq_tok_type(ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS ||
-           type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K;
+           type == GGML_TYPE_IQ2_S || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
+           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS;
 }
 
 // the weights as bytes in v; the dot product: ds.x*(a0*d0 + a1*d1) - b*ds.y, d0 / d1 the sums of v[0..3] / v[4..7]
@@ -34,13 +35,14 @@ static constexpr __host__ __device__ bool mmvq_tok_half_sums() {
 
 template <ggml_type type>
 static constexpr __device__ bool mmvq_tok_two_scales() {
-    return type == GGML_TYPE_IQ2_S;
+    return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS;
 }
 
 // the types with a grid: its words are read from shared memory (a gather of 32 lanes from the cache takes many cycles)
 template <ggml_type type>
 static constexpr __host__ __device__ int mmvq_tok_grid_words() {
-    return type == GGML_TYPE_IQ3_S ? 512 : type == GGML_TYPE_IQ3_XXS ? 256 : type == GGML_TYPE_IQ2_S ? 2048 : 0;
+    return type == GGML_TYPE_IQ3_S ? 512 : type == GGML_TYPE_IQ3_XXS ? 256 : type == GGML_TYPE_IQ2_S ? 2048 :
+           type == GGML_TYPE_IQ2_XS ? 1024 : type == GGML_TYPE_IQ2_XXS ? 512 : 0;
 }
 
 template <ggml_type type>
@@ -51,6 +53,10 @@ static __device__ __forceinline__ void mmvq_tok_grid_init(uint32_t * grid, const
         src = (const uint32_t *) iq3s_grid;
     } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
         src = (const uint32_t *) iq3xxs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        src = (const uint32_t *) iq2xs_grid;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        src = (const uint32_t *) iq2xxs_grid;
     } else {
         src = (const uint32_t *) iq2s_grid;
     }
@@ -141,6 +147,25 @@ static __device__ __forceinline__ void mmvq_tok_load(const char * __restrict__ v
         o.q[0]  = mmvq_tok_u32(b->qs + 8*s + 0);
         o.q[1]  = mmvq_tok_u32(b->qs + 8*s + 4);
         o.signs = mmvq_tok_u32(b->qs + QK_K/4 + 4*s);
+        o.dm    = *(const uint16_t *) &b->d;
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        const block_iq4_xs * b = (const block_iq4_xs *) vrow + kb;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            o.q[k] = mmvq_tok_u32(b->qs + 16*s + 4*k);
+        }
+        o.sc = ((b->scales_l[s/2] >> (4*(s & 1))) & 0x0F) | (((b->scales_h >> (2*s)) & 0x03) << 4);
+        o.dm = *(const uint16_t *) &b->d;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        const block_iq2_xs * b = (const block_iq2_xs *) vrow + kb;
+        o.q[0] = mmvq_tok_u32(b->qs + 4*s + 0);
+        o.q[1] = mmvq_tok_u32(b->qs + 4*s + 2);
+        o.sc   = b->scales[s];
+        o.dm   = *(const uint16_t *) &b->d;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        const block_iq2_xxs * b = (const block_iq2_xxs *) vrow + kb;
+        o.q[0]  = mmvq_tok_u32(b->qs + 4*s + 0);
+        o.signs = mmvq_tok_u32(b->qs + 4*s + 2);
         o.dm    = *(const uint16_t *) &b->d;
     } else {
         static_assert(type == GGML_TYPE_IQ2_S, "mmvq_tok type");
@@ -239,6 +264,36 @@ static __device__ __forceinline__ void mmvq_tok_decode(const mmvq_tok_raw & r, c
         }
         o.a0 = d * (0.25f*(r.sc & 0x0F) + 0.125f);
         o.a1 = d * (0.25f*(r.sc >>   4) + 0.125f);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int2 v = get_int_from_table_16(r.q[k], kvalues_iq4nl);
+            o.v[k + 0] = v.x;
+            o.v[k + 4] = v.y;
+        }
+        o.a0 = d * ((int) r.sc - 32);
+        o.a1 = o.a0;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q  = (r.q[l/2] >> (16*(l % 2))) & 0xFFFF;
+            const uint32_t g  = q & 0x1FF;
+            const uint32_t s8 = ggml_cuda_ksigns8(q >> 9);
+            o.v[2*l + 0] = ggml_cuda_neg_bytes(grid[2*g + 0], s8);
+            o.v[2*l + 1] = ggml_cuda_neg_bytes(grid[2*g + 1], s8 >> 4);
+        }
+        o.a0 = d * (0.25f*(r.sc & 0x0F) + 0.125f);
+        o.a1 = d * (0.25f*(r.sc >>   4) + 0.125f);
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t g  = (r.q[0] >> (8*l)) & 0xFF;
+            const uint32_t s8 = ggml_cuda_ksigns8((r.signs >> (7*l)) & 0x7F);
+            o.v[2*l + 0] = ggml_cuda_neg_bytes(grid[2*g + 0], s8);
+            o.v[2*l + 1] = ggml_cuda_neg_bytes(grid[2*g + 1], s8 >> 4);
+        }
+        o.a0 = d * 0.125f * ((r.signs >> 27) | 1);
+        o.a1 = o.a0;
     }
 }
 
@@ -451,6 +506,10 @@ static bool mmvq_tok_launch(const void * vx, const void * vy, const ggml_cuda_mm
     // 11.8; equal where the memory is the limit)
     constexpr bool q8 = type == GGML_TYPE_Q8_0;
     if (q8 && (gate || ncols_x < 4096 || nrows > 2048)) {
+        return false;
+    }
+    // these gain from 2048 x 2048 on (1536 x 1024: ~1 us lost)
+    if ((type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS) && (int64_t) ncols_x*nrows < (1 << 22)) {
         return false;
     }
     if (!on || (fusion.multi_n > 0 && !(q8 && nrows <= 1024)) || fusion.shared_up || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale ||
