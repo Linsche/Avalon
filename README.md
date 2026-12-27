@@ -51,11 +51,14 @@ everything else in this README describes the original. This fork adds:
     (Q4_K and Q5_K: another rounding order). Prompts of ~9,500 tokens: Muse Glimmer 412 -> 507 t/s, ISTA's
     405 -> 485 t/s, Qwen4-35B-A3B Q8_0 2,280 -> 2,620 t/s. The perplexity of Muse on three texts: 5.914 / 5.917,
     3.756 / 3.757, 1.912 / 1.903.
-  - These types and Q8_0 no longer go to rocBLAS in a large batch (Q6_K only where a matrix has more outputs than
-    inputs). Qwen4-35B-A3B, prompts of ~4,600 tokens: Q8_0 1,870 -> 2,040 t/s, ISTA's Q4_K_S (its dense matrices are
-    Q8_0) 1,900 -> 2,090 t/s. The perplexity stays within its error on every text measured.
+  - Of the types measured only Q2_K still goes to rocBLAS in a large batch (from 1,024 tokens); Q8_0, Q3_K - Q6_K,
+    IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS and IQ2_XXS stay with MMQ. Qwen4-35B-A3B, prompts of ~4,600 tokens: Q8_0
+    1,870 -> 2,040 t/s, ISTA's Q4_K_S (its dense matrices are Q8_0) 1,900 -> 2,090 t/s. IQ4_XS, by MMQ since 27 Dec: a
+    product of 3,311 tokens takes 16 - 39 % less time; NemoChonk ISTA IQ3_S, five prompts of 8,100 - 10,900 tokens:
+    1,255 - 1,340 -> 1,311 - 1,401 t/s (+4.4 % on average), its perplexity in batches of 4,096 tokens 3.778 / 3.783
+    (+- 0.097).
   - For the other types, matrices of 8,192 inputs and more with fewer outputs by MMQ too, rocBLAS is slow for that shape
-    (`GGML_CUDA_RDNA2_MMQ_WIDE=0` turns this and the Q6_K rule off).
+    (`GGML_CUDA_RDNA2_MMQ_WIDE=0` turns this off).
 - **RDNA2 generation speed with a draft.** Checking a draft multiplies the dense matrices by a few tokens at once. A kernel
   of its own for that (`mmvq-tok.cuh`, up to 8 tokens; Q2_K - Q5_K, IQ3_S, IQ3_XXS, IQ2_S) unpacks each weight once for all
   tokens, loads the activations once for several rows and reads the IQ types' grids from shared memory. Muse Glimmer: a

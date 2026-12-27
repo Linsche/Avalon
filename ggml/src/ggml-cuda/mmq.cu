@@ -1030,9 +1030,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         // the types whose MMQ loop is written for RDNA2 (mmq-vec-dot.cuh) stay, faster than rocBLAS since (Muse Glimmer,
         // 6656 x 19968, 2039 tokens: Q4_K 23.3 against 23.5 ms, IQ3_S 20.6 / 23.5, IQ3_XXS 20.4 / 23.4, IQ2_S 22.6 / 23.5;
         // Q5_K 6656 x 4096 3.3 / 3.9; Qwen4-35B-A3B Q8_0, 2285 tokens: ssm_out 4096 x 2048 1.5 / 2.2, the shared expert's
-        // gate 0.3 / 0.9, qkv 2.9 / 3.0). Q6_K by its shape, see ggml_cuda_mul_mat's choice
-        const bool mmq_rdna2 = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-            type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S;
+        // gate 0.3 / 0.9, qkv 2.9 / 3.0). IQ4_XS, IQ2_XS and IQ2_XXS, unpacked to 8 bits, run Q8_0's loop. With the
+        // activations by scalar loads they, Q3_K and Q6_K win too, in 7 shapes of 1536 - 4096 inputs at 1100 and 3311
+        // tokens (4096 x 3072, 3311 tokens: IQ4_XS 2.7 / 4.5, Q3_K 3.2 / 4.6, IQ2_XS 3.1 / 4.6, IQ2_XXS 2.9 / 4.6;
+        // Q6_K 3072 x 9216 7.2 / 7.3). Q2_K does not (3072 x 9216, 3311 tokens: 9.3 / 7.2)
+        const bool mmq_rdna2 = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
+            type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S ||
+            type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS;
         if (blas_min > 0 && ne11 >= blas_min && !mmq_rdna2) {
             return false;
         }
